@@ -36,6 +36,11 @@ Tkinter GUI 的办公文档翻译工具，调用本地 LLM API 将 Excel/Word/PP
 - **权限边界**：用户明确要求 agent **不操作共享文件夹**（打包、替换由用户自己做）；项目内 `version.json` 仅作模板
 - 图标 `icon/download.png`（16×16，由 receipt_filler 项目的 `icon/下载.svg` 光栅化而来）随 spec 的 datas 打包
 
+## PDF 强制OCR 开关
+- GUI"强制OCR识别"复选框（深度思考右侧）→ 全局 `FORCE_OCR`；开启后 `scan_pages = 全页` → 走 OCR 流程（忽略文字层，仅输出 PDF/背景版）
+- 用途：**有文本层但不可靠**的文件（扫描件 + OCR 文字层，如 261009）；这类文件文字层是 OCR 产物（标题缺失、跨格合并、公章被识别），native 流程效果差
+- **竖排（縦書き）尝试失败，勿重复实现**：261009 的竖排标题在文字层是逐字 span，合并+竖排写回后与扫描底叠加、效果差 → 已回退；竖排文本保留原文（文档固有）
+
 ## PDF 翻译（index13 当前实现）的关键发现
 
 ### 文本提取与分组
@@ -47,6 +52,7 @@ Tkinter GUI 的办公文档翻译工具，调用本地 LLM API 将 Excel/Word/PP
 - **页面 /Rotate（90/270）**：`get_text`/`find_tables`/`get_image_rects` 返回**未旋转**坐标，而涂白/写字（`_vis_*` + `rotate=page.rotation`）按**视觉坐标**。`extract_texts_from_pdf` 必须把所有坐标 `* page.rotation_matrix` 转成视觉坐标（含 span bbox/origin、表格 cell、图片 rect）——否则旋转页文本组碎片化、写回文字被旋转 90°（261009 案例：整页文字纵向排列“切开”文件）
 - **涂白必须用 `Shape.commit(overlay=True)`**：`page.draw_rect(overlay=True)` 在本 PyMuPDF 版本对"扫描底图+文字层"的 PDF 实际落在背景层，盖不住图片上的原文（静态白块测试验证）
 - **"扫描底图 + 原生文字层"页面**（如静電群馬：电子文字层 + 整页扫描底）：文字层与底图存在偏移 → 逐行白块盖不严会露出原文叠加 → 对 `page_fullimage` 页且组与照片重叠 <10% 时改用**组矩形大块涂白**；与照片重叠大的组仍逐行（避免盖照片）
+- **边框清洗 vMerge 跨行**：vMerge 延续格是**空格**（无文字，无法用文本定位）→ 清洗时用"同列 restart 格的 x + 本行行带的 y"补 rect 参与边界判定；判定无线时除置 nil 外**取消 continue 的 vMerge**（否则 restart 格的边框会跨行渲染，"未実施"列线延伸到下一行——静電案例）
 - **文档固有限制**：OCR 文字层不全（扫描件部分标题无文字层）、竖排文字（縦書き）不支持翻译 → 这类文本保留原文，属文档固有而非 bug
 - **`insert_textbox` 在此 PyMuPDF 版本对 CJK 排版有 bug**（9 字宽空需 493pt 高度、溢出时不写入任何 span）——**不要使用**，用 `insert_text` + `_wrap_text` 手动拆行
 - `insert_textbox` 返回值：**正数=文字放下（未使用空间），负数=溢出（不写入）**，别搞反
