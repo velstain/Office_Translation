@@ -74,7 +74,6 @@ last_lang = ""
 istranslating = False
 translation_button = None
 update_frame = None
-FORCE_OCR = False  # 强制OCR识别（忽略文字层，按扫描件处理）
 
 # ==========================
 # 版本与更新检查（仅提示，不自动下载/替换）
@@ -224,10 +223,6 @@ def get_user_config():
     tk.Checkbutton(root, text="深度思考（开启后会显著降速）",
                    variable=think_var).place(x=320, y=103)
 
-    # 强制OCR：对"有文本层但不可靠"的PDF（如扫描件+OCR文字层），忽略文字层重新识别
-    force_ocr_var = tk.BooleanVar(master=root, value=False)
-    tk.Checkbutton(root, text="强制OCR识别", variable=force_ocr_var).place(x=520, y=103)
-
     tk.Label(root,text="API地址:").place(x=15,y=135)
 
     api_var = tk.StringVar(value=API_URL)
@@ -255,13 +250,11 @@ def get_user_config():
         global API_URL
         global MODEL_NAME
         global ENABLE_THINKING
-        global FORCE_OCR
 
         SOURCE_PATH = path_var.get()
         SOURCE_TYPE = mode_var.get()
         TARGET_LANG = lang_box.get()
         ENABLE_THINKING = bool(think_var.get())
-        FORCE_OCR = bool(force_ocr_var.get())
 
         # 允许用户修改API地址与模型名称（留空则保持原有配置）
         if api_var.get().strip():
@@ -939,8 +932,6 @@ def extract_texts_from_pdf(pdf):
 
             block_order += 1
 
-    # 竖排文本合并（行级）：单字行、视觉上同 x（±3）、y 递增、连续 ≥3 个 → 合并为竖排行
-    # （如 261009 的"重大災害対策会議"：文字层是逐字 span，否则会被拆成单字组）
     # 将行合并为"单元格组"（优先用表格检测，失败时用启发式）
     groups = _group_lines_into_cells(lines_to_translate, pdf)
 
@@ -2318,29 +2309,6 @@ def _clean_fake_borders(doc, pdf_path):
             best = cur
         return (best[0], best[-1], sum(best) / len(best))
 
-    # 预扫描：每列最近一次 vMerge restart 格的文本（用于定位"空格"continue tc——
-    # 它们没有文字无法搜索，静電"未実施"跨行线就来自这种空格）
-    restart_by_col = {}
-    for _tbl in doc.tables:
-        for _tr in _tbl._tbl.iter(qn('w:tr')):
-            _col = 0
-            for _tc in _tr.findall(qn('w:tc')):
-                _tcPr = _tc.find(qn('w:tcPr'))
-                _gs = 1
-                if _tcPr is not None:
-                    _g = _tcPr.find(qn('w:gridSpan'))
-                    if _g is not None:
-                        try:
-                            _gs = int(_g.get(qn('w:val')) or 1)
-                        except Exception:
-                            _gs = 1
-                    _v = _tcPr.find(qn('w:vMerge'))
-                    if _v is not None and (_v.get(qn('w:val')) or 'continue') == 'restart':
-                        _txt = ''.join(_tc.itertext()).strip()
-                        if _txt:
-                            restart_by_col[(id(_tbl), _col)] = _txt
-                _col += _gs
-
     for tbl in doc.tables:
         try:
             for tr in tbl._tbl.iter(qn('w:tr')):
@@ -2363,32 +2331,6 @@ def _clean_fake_borders(doc, pdf_path):
                                 best = r
                     rects.append(best)
 
-                # vMerge continue 空格：无文字无法定位 → 用同列上方 restart 格的 x 范围
-                # 构造"本行 y 带"的伪 rect，参与边界判定（静電"未実施"跨行延伸线的来源）
-                if any(not t for t in texts):
-                    _col = 0
-                    for _i, _tc2 in enumerate(tcs):
-                        _tcPr2 = _tc2.find(qn('w:tcPr'))
-                        _gs2 = 1
-                        _is_cont = False
-                        if _tcPr2 is not None:
-                            _g2 = _tcPr2.find(qn('w:gridSpan'))
-                            if _g2 is not None:
-                                try:
-                                    _gs2 = int(_g2.get(qn('w:val')) or 1)
-                                except Exception:
-                                    _gs2 = 1
-                            _v2 = _tcPr2.find(qn('w:vMerge'))
-                            if _v2 is not None and (_v2.get(qn('w:val')) or 'continue') == 'continue':
-                                _is_cont = True
-                        if _is_cont and not texts[_i] and rects[_i] is None:
-                            _rt = restart_by_col.get((id(tbl), _col))
-                            if _rt:
-                                _rr = _matches(_rt)
-                                if _rr:
-                                    rects[_i] = fitz.Rect(_rr[0].x0, y0, _rr[0].x1, y1)
-                        _col += _gs2
-
                 # 相邻 cell 边界：区间 (A右缘, B左缘) 内、行带内有线→保留（真列线）；
                 # 无线→pdf2docx 按文字间隙误加的假线 → 仅清除边框（不改格子结构：
                 # 结构一变，替换循环的 (ri, ci) 旧索引就会写错格；碎标题合并留待后续专门机制）
@@ -2408,14 +2350,6 @@ def _clean_fake_borders(doc, pdf_path):
                     if not hit:
                         _nil_border(tcs[i], 'w:end')
                         _nil_border(tcs[i + 1], 'w:start')
-                        # vMerge 空格：restart 格的边框会跨行渲染（"未実施"延伸线），
-                        # 取消 continue 的 vMerge 让本行成为独立空格（其边框已置 nil）
-                        for _tc3 in (tcs[i], tcs[i + 1]):
-                            _tp3 = _tc3.find(qn('w:tcPr'))
-                            if _tp3 is not None:
-                                _vv3 = _tp3.find(qn('w:vMerge'))
-                                if _vv3 is not None and (_vv3.get(qn('w:val')) or 'continue') == 'continue':
-                                    _tp3.remove(_vv3)
         except Exception:
             continue
     pdf_doc.close()
@@ -3320,9 +3254,6 @@ def process_single_file(file_path):
                         img_area = max(img_area, r.width * r.height)
                 if chars < 20 and area > 0 and img_area > area * 0.5:
                     scan_pages.add(p.number)
-            if FORCE_OCR and len(pdf) > 0:
-                scan_pages = set(range(len(pdf)))
-                log("⚠️ 已开启强制OCR识别：忽略文字层，按扫描件处理（仅输出 PDF/背景版）")
             all_scanned = bool(scan_pages) and len(scan_pages) == len(pdf)
 
             t0 = time.time()
