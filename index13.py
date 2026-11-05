@@ -74,6 +74,7 @@ last_lang = ""
 istranslating = False
 translation_button = None
 update_frame = None
+FORCE_OCR = False  # 强制OCR识别（忽略文字层，按扫描件处理）
 
 # ==========================
 # 版本与更新检查（仅提示，不自动下载/替换）
@@ -223,6 +224,10 @@ def get_user_config():
     tk.Checkbutton(root, text="深度思考（开启后会显著降速）",
                    variable=think_var).place(x=320, y=103)
 
+    # 强制OCR：对"有文本层但不可靠"的PDF（如扫描件+OCR文字层），忽略文字层重新识别
+    force_ocr_var = tk.BooleanVar(master=root, value=False)
+    tk.Checkbutton(root, text="强制OCR识别", variable=force_ocr_var).place(x=520, y=103)
+
     tk.Label(root,text="API地址:").place(x=15,y=135)
 
     api_var = tk.StringVar(value=API_URL)
@@ -250,11 +255,13 @@ def get_user_config():
         global API_URL
         global MODEL_NAME
         global ENABLE_THINKING
+        global FORCE_OCR
 
         SOURCE_PATH = path_var.get()
         SOURCE_TYPE = mode_var.get()
         TARGET_LANG = lang_box.get()
         ENABLE_THINKING = bool(think_var.get())
+        FORCE_OCR = bool(force_ocr_var.get())
 
         # 允许用户修改API地址与模型名称（留空则保持原有配置）
         if api_var.get().strip():
@@ -3254,6 +3261,9 @@ def process_single_file(file_path):
                         img_area = max(img_area, r.width * r.height)
                 if chars < 20 and area > 0 and img_area > area * 0.5:
                     scan_pages.add(p.number)
+            if FORCE_OCR and len(pdf) > 0:
+                scan_pages = set(range(len(pdf)))
+                log("⚠️ 已开启强制OCR识别：忽略文字层，按扫描件处理（仅输出 PDF/背景版）")
             all_scanned = bool(scan_pages) and len(scan_pages) == len(pdf)
 
             t0 = time.time()
