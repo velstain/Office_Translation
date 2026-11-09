@@ -2481,6 +2481,39 @@ def create_docx_from_pdf(pdf_path, output, groups=None):
         groups, unique_texts, text_to_id = extract_texts_from_pdf(pdf)
     col_map, col_max_right = _build_col_map(groups, page_w_pt)
 
+    # 背景版：纯电子版页用 redaction 真删文字（渲染背景后无原文，不需涂白）；
+    # "扫描底图+文字层"页图片里的字删不掉，仍走涂白。仅改内存副本，不动原文件。
+    scan_bg_pages = set()
+    for _p in pdf:
+        _area = _p.rect.width * _p.rect.height
+        for _im in _p.get_images(full=True):
+            _hit = False
+            for _r in _p.get_image_rects(_im[0]):
+                if _area > 0 and (_r.width * _r.height) > _area * 0.6:
+                    scan_bg_pages.add(_p.number)
+                    _hit = True
+                    break
+            if _hit:
+                break
+    _has_lineart_none = hasattr(fitz, "PDF_REDACT_LINE_ART_NONE")
+    for _p in pdf:
+        if _p.number in scan_bg_pages:
+            continue
+        try:
+            for _blk in _p.get_text("blocks"):
+                if _blk[6] != 0:
+                    continue
+                _rr = fitz.Rect(_blk[:4])
+                if _rr.width > 0 and _rr.height > 0:
+                    _p.add_redact_annot(_rr)
+            if _has_lineart_none:
+                _p.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,
+                                    graphics=fitz.PDF_REDACT_LINE_ART_NONE)
+            else:
+                _p.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
+        except Exception:
+            pass
+
     # 创建文档并设置页面尺寸 = PDF页面
     doc = Document()
     sec = doc.sections[0]
@@ -2513,10 +2546,12 @@ def create_docx_from_pdf(pdf_path, output, groups=None):
         # 段落流只有一行空段，避免多段排布撑出多余页面、浮动对象跑错页
         ap = doc.add_paragraph()
         ar = ap.add_run()
-        # 背景图：像素级"底色克隆涂白"（替换文本区像素为采样底色；紫/黄/粉/白自适配，
-        # 不产生 draw_rect 多边形遮盖的伪影；照片上标注框涂白）
+        # 背景图：纯电子版页已 redact（背景无原文）→ 直接渲染；扫描底页仍涂白
         pm2 = pdf[page_idx].get_pixmap(matrix=fitz.Matrix(2, 2), colorspace=fitz.csRGB)
-        bg_png = _make_cleaned_bg(pdf[page_idx], page_idx, pages.get(page_idx, []), pm2)
+        if page_idx in scan_bg_pages:
+            bg_png = _make_cleaned_bg(pdf[page_idx], page_idx, pages.get(page_idx, []), pm2)
+        else:
+            bg_png = pdf[page_idx].get_pixmap(dpi=150).tobytes("png")
         _add_bg_image(doc, bg_png, cur_w_pt, cur_h_pt, drawing_id, ar)
         drawing_id += 1
         # 该页翻译文字文本框（每组一框：框=组rect原文区域；透明填充，文字只作为译文层）
