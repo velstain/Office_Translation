@@ -2500,12 +2500,15 @@ def create_docx_from_pdf(pdf_path, output, groups=None):
         if _p.number in scan_bg_pages:
             continue
         try:
+            _pm = _p.get_pixmap(matrix=fitz.Matrix(2, 2), colorspace=fitz.csRGB)
             for _blk in _p.get_text("blocks"):
                 if _blk[6] != 0:
                     continue
                 _rr = fitz.Rect(_blk[:4])
                 if _rr.width > 0 and _rr.height > 0:
-                    _p.add_redact_annot(_rr)
+                    # 填充色=该块采样底色（紫/黄/粉/白自适配），避免一律白色破坏表格底色
+                    _bg = _sample_bg_color_pm(_pm, _rr) or (1, 1, 1)
+                    _p.add_redact_annot(_rr, fill=_bg)
             if _has_lineart_none:
                 _p.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,
                                     graphics=fitz.PDF_REDACT_LINE_ART_NONE)
@@ -2551,7 +2554,8 @@ def create_docx_from_pdf(pdf_path, output, groups=None):
         if page_idx in scan_bg_pages:
             bg_png = _make_cleaned_bg(pdf[page_idx], page_idx, pages.get(page_idx, []), pm2)
         else:
-            bg_png = pdf[page_idx].get_pixmap(dpi=150).tobytes("png")
+            # 电子版：redact 已删文字，再用行底色采样覆色（保持表头紫/黄/粉底纹）
+            bg_png = _make_cleaned_bg(pdf[page_idx], page_idx, pages.get(page_idx, []), pm2)
         _add_bg_image(doc, bg_png, cur_w_pt, cur_h_pt, drawing_id, ar)
         drawing_id += 1
         # 该页翻译文字文本框（每组一框：框=组rect原文区域；透明填充，文字只作为译文层）
