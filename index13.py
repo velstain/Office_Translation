@@ -1765,7 +1765,12 @@ def extract_texts_from_scanned_pdf(pdf, dpi=300, pages=None):
             except Exception:
                 continue
             r = fitz.Rect(x0 / scale, y0 / scale, x1 / scale, y1 / scale)
-            fs = max(r.height * 0.78, 6)
+            # 竖排列框（整列一字，高远大于宽）字号按"字宽/每字高"估，不能用整列高×0.78
+            if r.height > r.width * 1.5:
+                _n = max(len(txt.strip()), 1)
+                fs = max(min(r.width * 0.9, r.height / _n * 0.9), 6)
+            else:
+                fs = max(r.height * 0.78, 6)
             rows.append({"text": txt.strip(), "rect": r, "fontsize": fs,
                          "color": 0, "flags": 0})
         # 同一 y 带内、x 紧邻的框合并为一行（避免半字/缺字框拆成多个组）
@@ -1776,7 +1781,12 @@ def extract_texts_from_scanned_pdf(pdf, dpi=300, pages=None):
                 last = merged[-1]
                 dy = abs((row["rect"].y0 + row["rect"].y1) / 2 - (last["rect"].y0 + last["rect"].y1) / 2)
                 gap = row["rect"].x0 - last["rect"].x1
-                if dy < max(row["rect"].height, last["rect"].height) * 0.6 and -4 < gap < last["fontsize"] * 2.2:
+                # 仅"都是横排形"的框才按同一行合并——否则竖排列框（高>>宽）会被
+                # 旁边紧贴的横排块（如"重大災害対策会議"与右侧"PAC製：…"）并入同组
+                _both_wide_form = (row["rect"].height <= row["rect"].width * 1.2
+                                   and last["rect"].height <= last["rect"].width * 1.2)
+                if (_both_wide_form and dy < max(row["rect"].height, last["rect"].height) * 0.6
+                        and -4 < gap < last["fontsize"] * 2.2):
                     nb = fitz.Rect(min(last["rect"].x0, row["rect"].x0),
                                    min(last["rect"].y0, row["rect"].y0),
                                    max(last["rect"].x1, row["rect"].x1),
