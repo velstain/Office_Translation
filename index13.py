@@ -75,6 +75,9 @@ last_lang = ""
 istranslating = False
 translation_button = None
 update_frame = None
+_update_label = None
+_status_label = None
+_progress_bar = None
 FORCE_OCR = False  # 强制OCR识别（忽略文字层，按扫描件处理）
 
 # ==========================
@@ -126,11 +129,14 @@ def _check_update_async():
 
 
 def _show_update_hint(latest, notes=""):
-    """主线程：在翻译按钮正下方显示"有新版本可用"""
+    """主线程：在标题栏右侧以胶囊样式显示"发现新版本"提示"""
     try:
         if update_frame is not None:
-            update_frame.place(x=280, y=483)
-            log(f"  发现新版本 v{latest}（当前 v{APP_VERSION}），点击消息提示可打开新版本存放目录")
+            if _update_label is not None:
+                _update_label.config(text=f"发现新版本 v{latest} · 点击打开")
+            update_frame.pack(side="right", padx=(12, 0), pady=(2, 0))
+            note_msg = f"（{notes.strip()}）" if notes and str(notes).strip() else ""
+            log(f"  发现新版本 v{latest}{note_msg}（当前 v{APP_VERSION}），点击右上角提示可打开目录")
     except Exception:
         pass
 
@@ -164,102 +170,370 @@ def _open_update_dir(_event=None):
 
 
 # ==========================
-# GUI
+# GUI（现代浅色卡片式响应式布局，支持 Windows 高分屏）
 # ==========================
 LANGUAGES = ["英文", "中文", "日语", "泰语", "韩语", "法语", "德语", "西班牙语", "俄语", "意大利语", "葡萄牙语"]
 
+_UI_PALETTE = {
+    "bg": "#F3F6FA",
+    "card": "#FFFFFF",
+    "border": "#E2E8F0",
+    "input_bg": "#F8FAFC",
+    "input_border": "#CBD5E1",
+    "primary": "#2563EB",
+    "primary_hover": "#1D4ED8",
+    "primary_press": "#1E40AF",
+    "primary_disabled": "#94A3B8",
+    "sec_bg": "#F8FAFC",
+    "sec_hover": "#EFF6FF",
+    "sec_border": "#CBD5E1",
+    "text": "#0F172A",
+    "text_sub": "#475569",
+    "text_muted": "#64748B",
+    "badge_bg": "#DBEAFE",
+    "badge_fg": "#1D4ED8",
+    "ok": "#15803D",
+    "warn": "#B45309",
+    "err": "#DC2626",
+    "log_bg": "#FAFBFD",
+}
+
+
+def _reset_gui_after_translate(had_error=False):
+    """线程安全地恢复翻译按钮、进度条与状态指示（无界面测试下静默跳过）"""
+    if root is None:
+        return
+    def _do():
+        try:
+            if translation_button is not None:
+                translation_button.config(
+                    state=tk.NORMAL, text="开始翻译",
+                    bg=_UI_PALETTE["primary"], fg="#FFFFFF", cursor="hand2"
+                )
+            if _progress_bar is not None:
+                _progress_bar.stop()
+                _progress_bar.pack_forget()
+            if _status_label is not None:
+                if had_error:
+                    _status_label.config(text="● 任务异常，请查看日志", fg=_UI_PALETTE["err"])
+                else:
+                    _status_label.config(text="● 全部任务已完成", fg=_UI_PALETTE["ok"])
+        except Exception:
+            pass
+    try:
+        root.after(0, _do)
+    except Exception:
+        pass
+
+
 def get_user_config():
 
-    global root, log_box
-    root = tk.Tk()
-    root.title("Office AI 翻译工具")
-    root.geometry("700x560")
-    root.resizable(False, False)
+    global root, log_box, translation_button, update_frame, _update_label, _status_label, _progress_bar
 
-    tk.Label(root,text="文件/文件夹:").place(x=15,y=25)
+    # 仅在启动真实 GUI 时开启 Windows High-DPI 感知，避免无界面测试受影响
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+    P = _UI_PALETTE
+    UI_FONT = "Microsoft YaHei UI"
+    MONO_FONT = "Microsoft YaHei UI"
+
+    root = tk.Tk()
+    root.title(f"Office AI 文档翻译工具  v{APP_VERSION}")
+    root.configure(bg=P["bg"])
+
+    dpi_scale = max(root.winfo_fpixels("1i") / 96.0, 1.0)
+    win_w = int(840 * min(dpi_scale, 1.25))
+    win_h = int(670 * min(dpi_scale, 1.25))
+    scr_w = root.winfo_screenwidth()
+    scr_h = root.winfo_screenheight()
+    win_w = min(win_w, max(scr_w - 40, 720))
+    win_h = min(win_h, max(scr_h - 80, 560))
+    pos_x = max((scr_w - win_w) // 2, 0)
+    pos_y = max((scr_h - win_h) // 2 - 15, 0)
+    root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
+    root.minsize(740, 580)
+    root.resizable(True, True)
+
+    # 定制 ttk 现代浅色样式
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except Exception:
+        pass
+    style.configure(
+        "Modern.TCombobox",
+        fieldbackground=P["input_bg"],
+        background=P["input_bg"],
+        foreground=P["text"],
+        bordercolor=P["input_border"],
+        lightcolor=P["input_bg"],
+        darkcolor=P["input_bg"],
+        arrowcolor=P["text_sub"],
+        padding=(8, 4),
+    )
+    style.map(
+        "Modern.TCombobox",
+        fieldbackground=[("readonly", P["input_bg"]), ("focus", "#FFFFFF")],
+        bordercolor=[("focus", P["primary"]), ("hover", "#94A3B8")],
+        selectbackground=[("readonly", P["input_bg"])],
+        selectforeground=[("readonly", P["text"])],
+    )
+    root.option_add("*TCombobox*Listbox.font", (UI_FONT, 9))
+    root.option_add("*TCombobox*Listbox.background", "#FFFFFF")
+    root.option_add("*TCombobox*Listbox.selectBackground", P["badge_bg"])
+    root.option_add("*TCombobox*Listbox.selectForeground", P["badge_fg"])
+    style.configure(
+        "Modern.Horizontal.TProgressbar",
+        troughcolor=P["border"],
+        background=P["primary"],
+        bordercolor=P["border"],
+        lightcolor=P["primary"],
+        darkcolor=P["primary"],
+        thickness=5,
+    )
+    style.configure(
+        "Modern.Vertical.TScrollbar",
+        background="#CBD5E1",
+        troughcolor=P["log_bg"],
+        bordercolor=P["log_bg"],
+        arrowcolor=P["text_muted"],
+        gripcount=0,
+    )
+    style.map("Modern.Vertical.TScrollbar", background=[("active", "#94A3B8")])
+
+    def _make_card(parent, pad_x=16, pad_y=12):
+        card = tk.Frame(
+            parent, bg=P["card"],
+            highlightbackground=P["border"], highlightthickness=1, bd=0,
+        )
+        inner = tk.Frame(card, bg=P["card"])
+        inner.pack(fill="both", expand=True, padx=pad_x, pady=pad_y)
+        return card, inner
+
+    def _make_entry(parent, textvariable, font_size=9):
+        wrap = tk.Frame(
+            parent, bg=P["input_bg"],
+            highlightbackground=P["input_border"], highlightcolor=P["primary"],
+            highlightthickness=1, bd=0,
+        )
+        ent = tk.Entry(
+            wrap, textvariable=textvariable, font=(UI_FONT, font_size),
+            bg=P["input_bg"], fg=P["text"], insertbackground=P["primary"],
+            relief="flat", bd=0,
+        )
+        ent.pack(fill="x", expand=True, padx=8, pady=5)
+        ent.bind("<FocusIn>", lambda _e: (wrap.config(bg="#FFFFFF", highlightbackground=P["primary"]), ent.config(bg="#FFFFFF")))
+        ent.bind("<FocusOut>", lambda _e: (wrap.config(bg=P["input_bg"], highlightbackground=P["input_border"]), ent.config(bg=P["input_bg"])))
+        return wrap, ent
+
+    def _make_sec_btn(parent, text, command, padx=12, pady=4):
+        wrap = tk.Frame(
+            parent, bg=P["sec_border"], bd=0, highlightthickness=0,
+        )
+        btn = tk.Button(
+            wrap, text=text, command=command, font=(UI_FONT, 9),
+            bg=P["sec_bg"], fg=P["text_sub"],
+            activebackground=P["badge_bg"], activeforeground=P["badge_fg"],
+            relief="flat", bd=0, padx=padx, pady=pady, cursor="hand2",
+        )
+        btn.pack(padx=1, pady=1)
+        btn.bind("<Enter>", lambda _e: (btn.config(bg=P["sec_hover"], fg=P["primary"]), wrap.config(bg="#93C5FD")))
+        btn.bind("<Leave>", lambda _e: (btn.config(bg=P["sec_bg"], fg=P["text_sub"]), wrap.config(bg=P["sec_border"])))
+        return wrap, btn
+
+    # 主容器（响应式 grid）
+    shell = tk.Frame(root, bg=P["bg"])
+    shell.pack(fill="both", expand=True, padx=18, pady=14)
+    shell.grid_columnconfigure(0, weight=1)
+    shell.grid_rowconfigure(4, weight=1)  # 日志卡片随窗口拉伸
+
+    # -------- 1. 顶部标题栏 --------
+    header = tk.Frame(shell, bg=P["bg"])
+    header.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+
+    title_left = tk.Frame(header, bg=P["bg"])
+    title_left.pack(side="left", fill="x", expand=True)
+
+    title_row = tk.Frame(title_left, bg=P["bg"])
+    title_row.pack(anchor="w")
+    tk.Label(
+        title_row, text="Office AI 文档翻译工具",
+        font=(UI_FONT, 14, "bold"), bg=P["bg"], fg=P["text"],
+    ).pack(side="left")
+    tk.Label(
+        title_row, text=f" v{APP_VERSION} ",
+        font=(UI_FONT, 8, "bold"), bg=P["badge_bg"], fg=P["badge_fg"],
+        padx=5, pady=1,
+    ).pack(side="left", padx=(8, 0), pady=(2, 0))
+
+    tk.Label(
+        title_left,
+        text="保留原版排版样式 · 支持 Excel / Word / PPT / PDF（自动识别扫描件与隐藏 OCR 层）",
+        font=(UI_FONT, 9), bg=P["bg"], fg=P["text_muted"],
+    ).pack(anchor="w", pady=(3, 0))
+
+    # 更新提示胶囊（默认隐藏，发现新版本才在标题栏右侧出现）
+    update_frame = tk.Frame(
+        header, bg="#EFF6FF", highlightbackground="#93C5FD",
+        highlightthickness=1, padx=10, pady=5, cursor="hand2",
+    )
+    try:
+        _update_icon_img = tk.PhotoImage(file=_resource_path(UPDATE_ICON))
+        _icon_label = tk.Label(update_frame, image=_update_icon_img, bg="#EFF6FF", cursor="hand2")
+        _icon_label.image = _update_icon_img
+        _icon_label.pack(side="left")
+        _icon_label.bind("<Button-1>", _open_update_dir)
+    except Exception:
+        _update_icon_img = None
+    _update_label = tk.Label(
+        update_frame, text="有新版本可用", fg=P["primary_hover"], bg="#EFF6FF",
+        font=(UI_FONT, 9, "bold"), cursor="hand2",
+    )
+    _update_label.pack(side="left", padx=(5, 0))
+    _update_label.bind("<Button-1>", _open_update_dir)
+    update_frame.bind("<Button-1>", _open_update_dir)
+    update_frame.pack_forget()
+
+    # -------- 2. 卡片 1：源文件与翻译选项 --------
+    src_card, src_in = _make_card(shell, pad_x=16, pad_y=12)
+    src_card.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+    src_in.grid_columnconfigure(1, weight=1)
 
     path_var = tk.StringVar()
-    path_entry = tk.Entry(root,textvariable=path_var,width=70)
-    path_entry.place(x=100,y=25)
+    mode_var = tk.StringVar(value="file")
 
-    mode_var = tk.StringVar()
-    mode_var.set("file")
+    lbl_row1 = tk.Frame(src_in, bg=P["card"])
+    lbl_row1.grid(row=0, column=0, sticky="w", padx=(0, 10))
+    tk.Label(lbl_row1, text="待译路径", font=(UI_FONT, 9, "bold"), bg=P["card"], fg=P["text_sub"]).pack(side="left")
+    mode_badge = tk.Label(
+        lbl_row1, text="未选择", font=(UI_FONT, 8),
+        bg="#F1F5F9", fg=P["text_muted"], padx=5, pady=1,
+    )
+    mode_badge.pack(side="left", padx=(6, 0))
+
+    path_wrap, _path_entry = _make_entry(src_in, path_var)
+    path_wrap.grid(row=0, column=1, sticky="ew", padx=(0, 8))
+
+    def _sync_mode_badge(*_args):
+        p = path_var.get().strip()
+        if not p:
+            mode_badge.config(text="未选择", bg="#F1F5F9", fg=P["text_muted"])
+            return
+        if os.path.isdir(p):
+            mode_var.set("folder")
+            mode_badge.config(text="文件夹", bg="#EDE9FE", fg="#6D28D9")
+        else:
+            mode_var.set("file")
+            mode_badge.config(text="单文件", bg=P["badge_bg"], fg=P["badge_fg"])
+
+    path_var.trace_add("write", _sync_mode_badge)
 
     def choose_file():
-
         filename = filedialog.askopenfilename(
-            title="请选择文件",
+            title="请选择待翻译文件",
             filetypes=[
-                ("Office文件","*.xlsx *.xlsm *.xls *.docx *.pptx *.pdf"),
-                ("所有文件","*.*")
-            ]
+                ("Office 与 PDF 文件", "*.xlsx *.xlsm *.xls *.docx *.pptx *.doc *.ppt *.pdf"),
+                ("所有文件", "*.*"),
+            ],
         )
-
         if filename:
-            path_var.set(filename)
             mode_var.set("file")
-
+            path_var.set(filename)
 
     def choose_folder():
-
-        folder = filedialog.askdirectory(title="请选择文件夹")
-
+        folder = filedialog.askdirectory(title="请选择待翻译文件夹")
         if folder:
-            path_var.set(folder)
             mode_var.set("folder")
+            path_var.set(folder)
 
-    tk.Button(root,text="选择文件",command=choose_file).place(x=100,y=60)
+    def open_selected_dir():
+        p = path_var.get().strip()
+        target = p if os.path.isdir(p) else (os.path.dirname(p) if p else "")
+        if target and os.path.isdir(target):
+            try:
+                os.startfile(target)
+            except Exception as e:
+                messagebox.showerror("无法打开", f"打开目录失败：{e}")
+        else:
+            messagebox.showinfo("提示", "请先选择有效的文件或文件夹路径。")
 
-    tk.Button(root,text="选择文件夹",command=choose_folder).place(x=200,y=60)
+    btn_group = tk.Frame(src_in, bg=P["card"])
+    btn_group.grid(row=0, column=2, sticky="e")
+    w_bf, _ = _make_sec_btn(btn_group, "选择文件", choose_file)
+    w_bf.pack(side="left", padx=(0, 6))
+    w_bd, _ = _make_sec_btn(btn_group, "选择文件夹", choose_folder)
+    w_bd.pack(side="left", padx=(0, 6))
+    w_bo, _ = _make_sec_btn(btn_group, "打开目录", open_selected_dir, padx=10)
+    w_bo.pack(side="left")
 
-    tk.Label(root,text="目标语言:").place(x=15,y=105)
+    # 卡片分隔细线
+    tk.Frame(src_in, bg="#F1F5F9", height=1).grid(row=1, column=0, columnspan=3, sticky="ew", pady=10)
 
-    lang_box = ttk.Combobox(root,values=LANGUAGES,width=20)
+    # 第二行：目标语言与开关
+    opt_row = tk.Frame(src_in, bg=P["card"])
+    opt_row.grid(row=2, column=0, columnspan=3, sticky="ew")
 
-    lang_box.place(x=100,y=105)
-
+    tk.Label(opt_row, text="目标语言", font=(UI_FONT, 9, "bold"), bg=P["card"], fg=P["text_sub"]).pack(side="left", padx=(0, 10))
+    lang_box = ttk.Combobox(opt_row, values=LANGUAGES, width=14, state="readonly", style="Modern.TCombobox", font=(UI_FONT, 9))
+    lang_box.pack(side="left")
     lang_box.current(2)
+
+    tk.Frame(opt_row, bg=P["border"], width=1, height=20).pack(side="left", padx=18)
 
     # 模型思考模式：默认关闭（提速约 10 倍）；若发现翻译质量差可勾选恢复
     think_var = tk.BooleanVar(master=root, value=False)
-    tk.Checkbutton(root, text="深度思考（开启后会显著降速）",
-                   variable=think_var).place(x=320, y=103)
+    tk.Checkbutton(
+        opt_row, text="深度思考（开启后会显著降速）", variable=think_var,
+        bg=P["card"], activebackground=P["card"], fg=P["text_sub"],
+        selectcolor="#FFFFFF", font=(UI_FONT, 9), cursor="hand2", bd=0,
+    ).pack(side="left", padx=(0, 18))
 
     # 强制OCR：对"有文本层但不可靠"的PDF（如扫描件+OCR文字层），忽略文字层重新识别
     force_ocr_var = tk.BooleanVar(master=root, value=False)
-    tk.Checkbutton(root, text="强制OCR识别", variable=force_ocr_var).place(x=520, y=103)
+    tk.Checkbutton(
+        opt_row, text="强制 OCR 识别（忽略原 PDF 文字层）", variable=force_ocr_var,
+        bg=P["card"], activebackground=P["card"], fg=P["text_sub"],
+        selectcolor="#FFFFFF", font=(UI_FONT, 9), cursor="hand2", bd=0,
+    ).pack(side="left")
 
-    tk.Label(root,text="API地址:").place(x=15,y=135)
+    # -------- 3. 卡片 2：模型服务配置 --------
+    cfg_card, cfg_in = _make_card(shell, pad_x=16, pad_y=11)
+    cfg_card.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+    cfg_in.grid_columnconfigure(1, weight=3)
+    cfg_in.grid_columnconfigure(3, weight=2)
 
+    tk.Label(cfg_in, text="API 地址", font=(UI_FONT, 9, "bold"), bg=P["card"], fg=P["text_sub"]).grid(row=0, column=0, sticky="w", padx=(0, 10))
     api_var = tk.StringVar(value=API_URL)
-    api_entry = tk.Entry(root,textvariable=api_var,width=70)
-    api_entry.place(x=100,y=135)
+    api_wrap, _api_entry = _make_entry(cfg_in, api_var)
+    api_wrap.grid(row=0, column=1, sticky="ew", padx=(0, 18))
 
-    tk.Label(root,text="模型名称:").place(x=15,y=165)
-
+    tk.Label(cfg_in, text="模型名称", font=(UI_FONT, 9, "bold"), bg=P["card"], fg=P["text_sub"]).grid(row=0, column=2, sticky="w", padx=(0, 10))
     model_var = tk.StringVar(value=MODEL_NAME)
-    model_entry = tk.Entry(root,textvariable=model_var,width=70)
-    model_entry.place(x=100,y=165)
+    model_wrap, _model_entry = _make_entry(cfg_in, model_var)
+    model_wrap.grid(row=0, column=3, sticky="ew")
 
-    tk.Label(root,text="运行日志:").place(x=15,y=200)
-
-    log_box = tk.Text(root,width=82,height=16)
-
-    log_box.place(x=15,y=230)
+    # -------- 4. 主操作与状态栏 --------
+    act_bar = tk.Frame(shell, bg=P["bg"])
+    act_bar.grid(row=3, column=0, sticky="ew", pady=(2, 10))
 
     def start():
+        global SOURCE_PATH, SOURCE_TYPE, TARGET_LANG, istranslating
+        global API_URL, MODEL_NAME, ENABLE_THINKING, FORCE_OCR
 
-        global SOURCE_PATH
-        global SOURCE_TYPE
-        global TARGET_LANG
-        global istranslating
-        global API_URL
-        global MODEL_NAME
-        global ENABLE_THINKING
-        global FORCE_OCR
+        raw_path = path_var.get().strip()
+        if not raw_path or not os.path.exists(raw_path):
+            messagebox.showwarning("提示", "请先选择有效的文件或文件夹路径。")
+            return
 
-        SOURCE_PATH = path_var.get()
-        SOURCE_TYPE = mode_var.get()
+        SOURCE_PATH = raw_path
+        SOURCE_TYPE = "folder" if os.path.isdir(raw_path) else "file"
         TARGET_LANG = lang_box.get()
         ENABLE_THINKING = bool(think_var.get())
         FORCE_OCR = bool(force_ocr_var.get())
@@ -272,36 +546,105 @@ def get_user_config():
 
         if not istranslating:
             istranslating = True
-            threading.Thread(target=translate_worker,daemon=True).start()
-            translation_button.config(state=tk.DISABLED, text="翻译中...", bg="gray")
+            translation_button.config(
+                state=tk.DISABLED, text="翻译处理中...",
+                bg=P["primary_disabled"], fg="#FFFFFF", cursor="arrow",
+            )
+            _status_label.config(text="● 正在翻译处理中，请稍候...", fg=P["primary"])
+            _progress_bar.pack(side="left", padx=(12, 0))
+            _progress_bar.start(14)
+            threading.Thread(target=translate_worker, daemon=True).start()
+
+    translation_button = tk.Button(
+        act_bar, text="开始翻译", command=start,
+        font=(UI_FONT, 10, "bold"), bg=P["primary"], fg="#FFFFFF",
+        activebackground=P["primary_press"], activeforeground="#FFFFFF",
+        disabledforeground="#FFFFFF", relief="flat", bd=0,
+        padx=28, pady=7, cursor="hand2",
+    )
+    translation_button.pack(side="left")
+    translation_button.bind(
+        "<Enter>",
+        lambda _e: (not istranslating) and translation_button.config(bg=P["primary_hover"]),
+    )
+    translation_button.bind(
+        "<Leave>",
+        lambda _e: (not istranslating) and translation_button.config(bg=P["primary"]),
+    )
+
+    _status_label = tk.Label(
+        act_bar, text="● 就绪", font=(UI_FONT, 9),
+        bg=P["bg"], fg=P["text_muted"],
+    )
+    _status_label.pack(side="left", padx=(14, 0))
+
+    _progress_bar = ttk.Progressbar(
+        act_bar, mode="indeterminate", length=150,
+        style="Modern.Horizontal.TProgressbar",
+    )
+    # 空闲时隐藏
+
+    def clear_log():
+        try:
+            log_box.delete("1.0", tk.END)
+        except Exception:
+            pass
+
+    w_clr, _ = _make_sec_btn(act_bar, "清空日志", clear_log, padx=12, pady=4)
+    w_clr.pack(side="right", pady=2)
+
+    # -------- 5. 卡片 3：运行日志终端（随窗口自由拉伸） --------
+    log_card, log_in = _make_card(shell, pad_x=14, pad_y=10)
+    log_card.grid(row=4, column=0, sticky="nsew")
+    log_in.grid_columnconfigure(0, weight=1)
+    log_in.grid_rowconfigure(1, weight=1)
+
+    log_hdr = tk.Frame(log_in, bg=P["card"])
+    log_hdr.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+    tk.Label(log_hdr, text="运行日志", font=(UI_FONT, 9, "bold"), bg=P["card"], fg=P["text_sub"]).pack(side="left")
+    tk.Label(
+        log_hdr, text="PDF 默认输出：PDF 版 + Word 版 + 高保真背景版（扫描件自动跳过 Word 版）",
+        font=(UI_FONT, 8), bg=P["card"], fg=P["text_muted"],
+    ).pack(side="right")
+
+    log_frame = tk.Frame(
+        log_in, bg=P["log_bg"],
+        highlightbackground=P["border"], highlightthickness=1, bd=0,
+    )
+    log_frame.grid(row=1, column=0, sticky="nsew")
+    log_frame.grid_columnconfigure(0, weight=1)
+    log_frame.grid_rowconfigure(0, weight=1)
+
+    log_box = tk.Text(
+        log_frame, font=(MONO_FONT, 9),
+        bg=P["log_bg"], fg="#1E293B",
+        relief="flat", bd=0, wrap="word",
+        padx=10, pady=8, spacing1=2, spacing3=2,
+        insertbackground=P["primary"],
+    )
+    log_box.grid(row=0, column=0, sticky="nsew")
+
+    log_scroll = ttk.Scrollbar(
+        log_frame, orient="vertical", command=log_box.yview,
+        style="Modern.Vertical.TScrollbar",
+    )
+    log_scroll.grid(row=0, column=1, sticky="ns")
+    log_box.configure(yscrollcommand=log_scroll.set)
+
+    # 日志分级着色标签
+    log_box.tag_config("ok", foreground=P["ok"])
+    log_box.tag_config("warn", foreground=P["warn"])
+    log_box.tag_config("err", foreground=P["err"])
+    log_box.tag_config("head", foreground=P["badge_fg"], font=(MONO_FONT, 9, "bold"))
+    log_box.tag_config("meta", foreground=P["text_muted"])
 
     def on_close():
         root.destroy()
 
     root.protocol("WM_DELETE_WINDOW", on_close)
 
-    global translation_button, update_frame
-    translation_button = tk.Button(root,text="开始翻译",width=15,command=start)
-    translation_button.place(x=280,y=450)
-
-    # 更新提示（默认隐藏；发现新版本才显示在翻译按钮正下方）
-    update_frame = tk.Frame(root)
-    try:
-        _update_icon_img = tk.PhotoImage(file=_resource_path(UPDATE_ICON))
-        _icon_label = tk.Label(update_frame, image=_update_icon_img, cursor="hand2")
-        _icon_label.image = _update_icon_img  # 保持引用，防止被垃圾回收
-        _icon_label.pack(side="left")
-        _icon_label.bind("<Button-1>", _open_update_dir)
-    except Exception:
-        _update_icon_img = None
-    _update_label = tk.Label(update_frame, text="有新版本可用", fg="#1a73e8",
-                             font=("Microsoft YaHei", 9, "underline"), cursor="hand2")
-    _update_label.pack(side="left", padx=(3, 0))
-    _update_label.bind("<Button-1>", _open_update_dir)
-    update_frame.place_forget()  # 初始隐藏
     # 启动 1.5 秒后后台检查（不阻塞 UI）
     root.after(1500, _check_update_async)
-
     root.after(120, _poll_log)   # 启动日志队列轮询（必须在 mainloop 之前）
     root.mainloop()
 
@@ -322,11 +665,25 @@ def log(*args):
 
 
 def _poll_log():
-    """主线程日志轮询：从队列取消息刷新到日志框（避免工作线程直接操作 Tk）"""
+    """主线程日志轮询：从队列取消息刷新到日志框，并按关键字自动着色"""
     try:
         while True:
             msg = _log_queue.get_nowait()
-            log_box.insert(tk.END, msg + "\n")
+            tag = None
+            if "✅" in msg or "全部任务完成" in msg:
+                tag = "ok"
+            elif "❌" in msg or "失败" in msg or "程序异常" in msg:
+                tag = "err"
+            elif "⚠" in msg:
+                tag = "warn"
+            elif "====" in msg or msg.startswith("开始处理:"):
+                tag = "head"
+            elif msg.startswith("  ["):
+                tag = "meta"
+            if tag and isinstance(log_box, tk.Text):
+                log_box.insert(tk.END, msg + "\n", tag)
+            else:
+                log_box.insert(tk.END, msg + "\n")
             log_box.see(tk.END)
     except queue.Empty:
         pass
@@ -443,6 +800,16 @@ def _vlm_ocr_crop(crop_rgb_arr):
         return None
 
 
+def _sanitize_single_line_translation(src_text, out_text):
+    """防护1.5：原文无换行时，禁止模型擅自拆成多行或输出'原文\\n→ 译文'对照（261009 出席者重叠根因）"""
+    if "\n" in src_text or ("\n" not in out_text and "\r" not in out_text):
+        return out_text
+    out_lines = [ln.strip() for ln in out_text.splitlines() if ln.strip()]
+    if len(out_lines) == 2 and re.match(r"^(?:->|→|⇒|译文[:：])\s*\S+", out_lines[1]):
+        return re.sub(r"^(?:->|→|⇒|译文[:：])\s*", "", out_lines[1]).strip()
+    return re.sub(r"[ \t\xa0]*[\r\n]+[ \t\xa0]*", "  ", out_text).strip()
+
+
 def qwen_translate(text, target_lang="中文"):
 
     if not text or not str(text).strip():return ""
@@ -453,8 +820,9 @@ def qwen_translate(text, target_lang="中文"):
         extra_rule = "中日互译时，汉字人名请保留汉字（或对应目标语标准汉字），切勿音译为片假名，也不要随意更改人名用字。"
     sys_prompt = (
         f"你是一个专业办公与技术文档翻译引擎，请将用户输入准确翻译成{target_lang}。"
-        f"保持原意与原有换行、序号格式，术语采用规范书面语。{extra_rule}"
-        f"只输出翻译结果，不要解释，不要添加引号。"
+        f"保持原意与原有序号格式，术语采用规范书面语。{extra_rule}"
+        f"若原文包含换行符则保留对应换行；若原文为单行无换行，译文也必须保持单行，严禁自行拆行。"
+        f"只输出最终译文，不要输出原文对照、箭头说明或引号。"
     )
     messages = [
         {"role": "system", "content": sys_prompt},
@@ -476,6 +844,8 @@ def qwen_translate(text, target_lang="中文"):
         if any(mk in out for mk in _PROMPT_MARKERS):
             log(f"⚠ 模型输出夹杂提示词，已回退原文：{text[:25]}...")
             return text
+        # 防护1.5：单行原文禁止模型擅自拆行或输出箭头对照
+        out = _sanitize_single_line_translation(text, out)
         # 防护2：空输出或译文暴长（异常输出会撑爆 PDF 版排版、造成文本重叠）→ 回退原文
         if not out or len(out) > len(text) * 3 + 40:
             log(f"⚠ 模型输出异常（空/过长），已回退原文：{text[:25]}...")
@@ -1497,68 +1867,110 @@ def _plan_group_layout(group, translated, page_width, col_map, col_max_right, fo
     if box_w <= 0:
         box_w = rect.width
 
-    # 可用高度：从"首行基线 base_y" 到 max_y，留2pt边距（预算与真实行链一致：
-    # 行链=首个基线 + (n-1)*fs*1.25 行距 + 最后一行字高 fs*1.3）
+    # 可用高度与字号选择
     first = group["rows"][0] if group["rows"] else None
     o0 = first.get("origin") if first else None
-    if o0 is not None and hasattr(o0, "y"):
-        base_y = o0.y
-    else:
-        base_y = rect.y0 + fontsize
     max_y0 = group.get("max_y", rect.y1 + fontsize * 3)
     if is_scanned:
-        # 扫描页严格受下方相邻组/单元格底界约束，绝不用 rect.height 强行撑高导致多行叠字
-        max_h = max(max_y0 - base_y - 1.0, 6.5)
+        # 扫描页从组顶 rect.y0 到下方阻挡线 max_y0 计算真实可用总高，
+        # 避免从首行基线 base_y 算起后再扣一次 fs*1.3 导致紧凑单行全被误压到 5pt
+        avail_h = max(max_y0 - rect.y0 - 0.4, 5.5)
+        fs_single = None
+        if "\n" not in translated:
+            fs = fontsize
+            while fs >= 6.0:
+                tw = _measure_text_width(translated, fs, fontname, font_obj)
+                if tw <= box_w and fs * 1.05 <= avail_h:
+                    fs_single = fs
+                    break
+                fs -= 0.5
+        fs_multi = None
+        lines_multi = []
+        fs = fontsize
+        while fs >= 5:
+            lines_multi_t = _wrap_text(translated, fontname, fs, box_w, font_obj=font_obj)
+            n_lines = len(lines_multi_t)
+            if fs * 1.08 + (n_lines - 1) * fs * 1.22 <= avail_h:
+                fs_multi = fs
+                lines_multi = lines_multi_t
+                break
+            fs -= 0.5
+        if fs_single is not None:
+            fontsize = fs_single
+            lines = [translated]
+        elif fs_multi is not None:
+            fontsize = fs_multi
+            lines = lines_multi
+        else:
+            fontsize = 5
+            tw = _measure_text_width(translated, fontsize, fontname, font_obj)
+            if tw <= box_w and "\n" not in translated:
+                lines = [translated]
+            else:
+                lines = _wrap_text(translated, fontname, fontsize, box_w, font_obj=font_obj)
+            max_lines = max(1, int((avail_h - fontsize * 1.05) / (fontsize * 1.22)) + 1)
+            if len(lines) > max_lines:
+                lines = lines[:max_lines]
+                if lines and not lines[-1].endswith("…"):
+                    lines[-1] = lines[-1] + "…"
+        base_y = o0.y if (o0 is not None and hasattr(o0, "y")) else (rect.y0 + fontsize * 0.86)
+        line_step = fontsize * 1.22
     else:
+        if o0 is not None and hasattr(o0, "y"):
+            base_y = o0.y
+        else:
+            base_y = rect.y0 + fontsize
         max_h = max_y0 - base_y - 2
         if max_h < rect.height:
             max_h = rect.height
 
-    # 字号（单行优先 ≥7pt；否则多行）
-    fs_single = None
-    fs = fontsize
-    while fs >= 5:
-        tw = _measure_text_width(translated, fs, fontname, font_obj)
-        if tw <= box_w and fs * 1.3 <= max_h:
-            fs_single = fs
-            break
-        fs -= 0.5
+        # 字号（单行优先 ≥7pt；否则多行）
+        fs_single = None
+        if "\n" not in translated:
+            fs = fontsize
+            while fs >= 5:
+                tw = _measure_text_width(translated, fs, fontname, font_obj)
+                if tw <= box_w and fs * 1.3 <= max_h:
+                    fs_single = fs
+                    break
+                fs -= 0.5
 
-    fs_multi = None
-    lines_multi = []
-    fs = fontsize
-    while fs >= 5:
-        lines_multi_t = _wrap_text(translated, fontname, fs, box_w, font_obj=font_obj)
-        # 真实行链总高：(n-1)*fs*1.25（行距）+ fs*1.3（末行字高）
-        n_lines = len(lines_multi_t)
-        if (n_lines - 1) * fs * 1.25 + fs * 1.3 <= max_h:
-            fs_multi = fs
-            lines_multi = lines_multi_t
-            break
-        fs -= 0.5
+        fs_multi = None
+        lines_multi = []
+        fs = fontsize
+        while fs >= 5:
+            lines_multi_t = _wrap_text(translated, fontname, fs, box_w, font_obj=font_obj)
+            # 真实行链总高：(n-1)*fs*1.25（行距）+ fs*1.3（末行字高）
+            n_lines = len(lines_multi_t)
+            if (n_lines - 1) * fs * 1.25 + fs * 1.3 <= max_h:
+                fs_multi = fs
+                lines_multi = lines_multi_t
+                break
+            fs -= 0.5
 
-    if fs_single is not None and fs_single >= 7:
-        fontsize = fs_single
-        lines = [translated]
-    elif fs_multi is not None:
-        fontsize = fs_multi
-        lines = lines_multi
-    else:
-        fontsize = 5
-        tw = _measure_text_width(translated, fontsize, fontname, font_obj)
-        if tw <= box_w:
+        if fs_single is not None and fs_single >= 7:
+            fontsize = fs_single
             lines = [translated]
+        elif fs_multi is not None:
+            fontsize = fs_multi
+            lines = lines_multi
         else:
-            lines = _wrap_text(translated, fontname, fontsize, box_w, font_obj=font_obj)
-        # 兜底：5pt 仍放不下（译文异常过长）→ 按可容纳行数截断，
-        # 宁可少字也不与下方内容重叠（max_y 硬边界失效时最后一道防线）
-        max_lines = int((max_h - fontsize * 1.3) / (fontsize * 1.25)) + 1
-        if max_lines < 1:
-            max_lines = 1
-        if len(lines) > max_lines:
-            lines = lines[:max_lines]
-            if lines and not lines[-1].endswith("…"):
-                lines[-1] = lines[-1] + "…"
+            fontsize = 5
+            tw = _measure_text_width(translated, fontsize, fontname, font_obj)
+            if tw <= box_w and "\n" not in translated:
+                lines = [translated]
+            else:
+                lines = _wrap_text(translated, fontname, fontsize, box_w, font_obj=font_obj)
+            # 兜底：5pt 仍放不下（译文异常过长）→ 按可容纳行数截断，
+            # 宁可少字也不与下方内容重叠（max_y 硬边界失效时最后一道防线）
+            max_lines = int((max_h - fontsize * 1.3) / (fontsize * 1.25)) + 1
+            if max_lines < 1:
+                max_lines = 1
+            if len(lines) > max_lines:
+                lines = lines[:max_lines]
+                if lines and not lines[-1].endswith("…"):
+                    lines[-1] = lines[-1] + "…"
+        line_step = fontsize * 1.25
 
     rows = group["rows"]
     line_xy = []
@@ -1567,7 +1979,7 @@ def _plan_group_layout(group, translated, page_width, col_map, col_max_right, fo
     line_bold = []
     n = len(rows)
     # 连续行距模式（2.4 布局）：首行用原文基线（或组顶估算），
-    # 之后逐行 fs*1.25 均匀步进——避免"吸附碎片行 origin/x0"导致行距跳格、
+    # 之后逐行 line_step 均匀步进——避免"吸附碎片行 origin/x0"导致行距跳格、
     # 后半句偏右、超行溢出到下一格（照片区已按行拆组为单行组，不受影响）
     first = rows[0]
     base_x = box_x0 if (is_scanned and container is not None) else first["rect"].x0
@@ -1576,7 +1988,7 @@ def _plan_group_layout(group, translated, page_width, col_map, col_max_right, fo
         x = base_x
         if x + wid > box_x1:
             x = max(box_x1 - wid, base_x)
-        y = base_y + i * fontsize * 1.25
+        y = base_y + i * line_step
         line_xy.append((x, y))
         line_w.append(wid)
         # 逐行样式：优先本行 span 的颜色/粗体，无则用组级
@@ -3655,6 +4067,7 @@ def translate_worker():
         cache.clear()
         last_lang = TARGET_LANG
 
+    had_err = False
     try:
         if SOURCE_TYPE=="file":
             process_single_file(SOURCE_PATH)
@@ -3672,11 +4085,13 @@ def translate_worker():
 
         log("全部任务完成")
 
-    except Exception as e: log("程序异常:"+str(e))
+    except Exception as e:
+        had_err = True
+        log("程序异常:"+str(e))
 
     finally: 
         istranslating = False
-        root.after(0, lambda: translation_button.config(state=tk.NORMAL, text="开始翻译", bg="SystemButtonFace"))
+        _reset_gui_after_translate(had_err)
 
 def process_single_file(file_path):
 
