@@ -25,8 +25,9 @@ from pptx import Presentation
 # 配置
 # ==========================
 
-# API_URL = "http://10.237.192.42:8000/v1/chat/completions"
-# MODEL_NAME = "qwen3.6-35b-a3b"
+# 42和43并用，但如果43没能正常运行，模型名会变成qwen36
+API_URL = "http://10.237.192.42:8000/v1/chat/completions"
+MODEL_NAME = "qwen3.6-35b-a3b"
 
 # 备用1
 # API_URL = "http://10.237.192.46:8000/v1/chat/completions"
@@ -35,8 +36,8 @@ from pptx import Presentation
 # API_URL = "http://10.237.192.41:11434/v1/chat/completions"
 # MODEL_NAME = "qwen3.6:35b"
 # 备用3
-API_URL = "http://10.237.192.48:8000/v1/chat/completions"
-MODEL_NAME = "qwen3.6-35b-a3b"
+# API_URL = "http://10.237.192.48:8000/v1/chat/completions"
+# MODEL_NAME = "qwen3.6-35b-a3b"
 
 REQUEST_TIMEOUT = 1200
 
@@ -53,11 +54,11 @@ MAX_BATCH_CHARS = 4000
 SINGLE_TEXT_THRESHOLD = 1000
 
 # 当前程序版本（发版时改这里，并同步改共享目录的 version.json）
-APP_VERSION = "5.0"
+APP_VERSION = "5.1"
 
 # 新版本信息存放目录（共享路径；如路径变化改这里即可）
-# UPDATE_SHARE_DIR = r"\\10.237.105.210\install\AI\Office AI翻译工具V5"
-UPDATE_SHARE_DIR = r"\\10.237.105.210\install\AI\Office AI翻译工具 (ip-48)"
+UPDATE_SHARE_DIR = r"\\10.237.105.210\install\AI\Office AI翻译工具V5"
+# UPDATE_SHARE_DIR = r"\\10.237.105.210\install\AI\Office AI翻译工具 (ip-48)"
 UPDATE_VERSION_FILE = os.path.join(UPDATE_SHARE_DIR, "version.json")
 
 # 更新提示图标（相对程序目录；打包时随 spec 的 datas 进入 _internal/icon/）
