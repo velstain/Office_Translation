@@ -1208,20 +1208,95 @@ def _group_lines_to_paragraphs(lines):
     return paragraphs
 
 
-def _wrap_text(text, fontname, fontsize, max_width):
-    """按最大宽度将文本拆成多行（逐字符拆分，适用于CJK）"""
+_FONT_OBJ_CACHE = {}
+
+
+def _resolve_target_font(target_lang=None):
+    """按目标语言解析本地 Windows 真实字体，避免内置 china-s 把英文/数字按全角宽排版。
+    返回 (fontfile_or_None, pdf_font_alias, word_font_name, font_obj_or_None)。"""
+    lang = (target_lang or TARGET_LANG or "").strip()
+    fonts_dir = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+    if lang == "日语":
+        cands = [
+            ("YuGothM.ttc", "Yu Gothic"),
+            ("YuGothR.ttc", "Yu Gothic"),
+            ("msgothic.ttc", "MS Gothic"),
+            ("msmincho.ttc", "MS Mincho"),
+            ("msyh.ttc", "Microsoft YaHei"),
+        ]
+    elif lang == "韩语":
+        cands = [
+            ("malgun.ttf", "Malgun Gothic"),
+            ("msyh.ttc", "Microsoft YaHei"),
+        ]
+    elif lang == "泰语":
+        cands = [
+            ("LeelawUI.ttf", "Leelawadee UI"),
+            ("tahoma.ttf", "Tahoma"),
+            ("msyh.ttc", "Microsoft YaHei"),
+        ]
+    else:
+        cands = [
+            ("msyh.ttc", "Microsoft YaHei"),
+            ("simhei.ttf", "SimHei"),
+            ("simsun.ttc", "SimSun"),
+        ]
+    for fname, wname in cands:
+        fp = os.path.join(fonts_dir, fname)
+        if os.path.exists(fp):
+            fobj = _FONT_OBJ_CACHE.get(fp)
+            if fobj is None:
+                try:
+                    fobj = fitz.Font(fontfile=fp)
+                    _FONT_OBJ_CACHE[fp] = fobj
+                except Exception:
+                    continue
+            return fp, "f_cjk", wname, fobj
+    return None, "china-s", "Microsoft YaHei", None
+
+
+def _measure_text_width(text, fontsize, fontname="china-s", font_obj=None):
+    """精确测量文本宽度：优先使用真实字体对象 font_obj.text_length；
+    避免把自定义别名传给 fitz.get_text_length 引发 ValueError。"""
+    if not text:
+        return 0.0
+    if font_obj is not None:
+        try:
+            return font_obj.text_length(text, fontsize=fontsize)
+        except Exception:
+            pass
+    if fontname not in ("china-s", "helv", "tiro", "cour"):
+        _, _, _, fobj = _resolve_target_font()
+        if fobj is not None:
+            try:
+                return fobj.text_length(text, fontsize=fontsize)
+            except Exception:
+                pass
+        fontname = "china-s"
+    return fitz.get_text_length(text, fontname=fontname, fontsize=fontsize)
+
+
+def _wrap_text(text, fontname, fontsize, max_width, font_obj=None):
+    """按最大宽度将文本拆成多行（保留显式换行，段落内逐字符拆分，适用于CJK与混排）"""
+    segments = text.splitlines() if text else [""]
+    if not segments:
+        return [""]
     lines = []
-    current = ""
-    for ch in text:
-        test = current + ch
-        if fitz.get_text_length(test, fontname=fontname, fontsize=fontsize) <= max_width or not current:
-            current = test
-        else:
+    for seg in segments:
+        if not seg:
+            lines.append("")
+            continue
+        current = ""
+        for ch in seg:
+            test = current + ch
+            if _measure_text_width(test, fontsize, fontname, font_obj) <= max_width or not current:
+                current = test
+            else:
+                lines.append(current)
+                current = ch
+        if current:
             lines.append(current)
-            current = ch
-    if current:
-        lines.append(current)
-    return lines
+    return lines if lines else [""]
 
 
 def _cover_rect_pad(r):
@@ -1273,7 +1348,7 @@ def _build_col_map(groups, page_width, cross_ratio=0.4):
     return col_map, col_max_right
 
 
-def _plan_group_layout(group, translated, page_width, col_map, col_max_right, fontname="china-s", cross_ratio=0.4, right_limit=None):
+def _plan_group_layout(group, translated, page_width, col_map, col_max_right, fontname="china-s", cross_ratio=0.4, right_limit=None, font_obj=None, is_scanned=False):
     """计算一组翻译文本的布局计划：字号、拆行、每行写入坐标(x,y)与线宽。
     - x：按对应原文行 rect.x0 左对齐；超列盒右界则右对齐回截
     - y：每行用自己原文行的 origin.y（基线），合并大单元格(行间相距远)也不粘连；
@@ -1283,9 +1358,17 @@ def _plan_group_layout(group, translated, page_width, col_map, col_max_right, fo
     """
     rect = group["rect"]
     fontsize = group["fontsize"]
+    container = group.get("container")
 
-    # box范围：普通组从组起点延伸到列右边界（留2pt边距），跨列行用自身范围
-    if rect.width > page_width * cross_ratio:
+    # box范围：扫描页有栅格单元格容器时直接锁定在单元格内；
+    # 其余普通组从组起点延伸到列右边界（留2pt边距），跨列行用自身范围
+    if is_scanned and container is not None:
+        box_x0 = max(rect.x0, container.x0 + 1.0)
+        box_x1 = min(container.x1 - 1.5, page_width)
+        if box_x1 <= box_x0:
+            box_x0 = rect.x0
+            box_x1 = rect.x1
+    elif rect.width > page_width * cross_ratio:
         box_x0 = rect.x0
         box_x1 = rect.x1
     else:
@@ -1295,7 +1378,6 @@ def _plan_group_layout(group, translated, page_width, col_map, col_max_right, fo
         # - 容器边界可用时用整格宽（表格单元格）
         # - 否则：若同 y 带右侧紧邻有其它组（right_limit）→ 严格止于其左侧 2pt（防重叠，如 TBM 案例）
         #         若右侧空旷 → 放宽到列右界（标题/独立行可充分利用空间，不再被压窄）
-        container = group.get("container")
         if container is not None and container.width > rect.width:
             box_x1 = min(col_max_right.get(cid, rect.x1) - 2, page_width, container.x1 - 1)
         elif right_limit is not None:
@@ -1319,14 +1401,17 @@ def _plan_group_layout(group, translated, page_width, col_map, col_max_right, fo
         base_y = rect.y0 + fontsize
     max_y0 = group.get("max_y", rect.y1 + fontsize * 3)
     max_h = max_y0 - base_y - 2
-    if max_h < rect.height:
+    if is_scanned and container is not None:
+        # 扫描表格单元格硬边界：不能因为原手写字框高而突破底线
+        max_h = max(max_h, min(container.height, max_y0 - container.y0))
+    elif max_h < rect.height:
         max_h = rect.height
 
     # 字号（单行优先 ≥7pt；否则多行）
     fs_single = None
     fs = fontsize
     while fs >= 5:
-        tw = fitz.get_text_length(translated, fontname=fontname, fontsize=fs)
+        tw = _measure_text_width(translated, fs, fontname, font_obj)
         if tw <= box_w and fs * 1.3 <= max_h:
             fs_single = fs
             break
@@ -1336,7 +1421,7 @@ def _plan_group_layout(group, translated, page_width, col_map, col_max_right, fo
     lines_multi = []
     fs = fontsize
     while fs >= 5:
-        lines_multi_t = _wrap_text(translated, fontname, fs, box_w)
+        lines_multi_t = _wrap_text(translated, fontname, fs, box_w, font_obj=font_obj)
         # 真实行链总高：(n-1)*fs*1.25（行距）+ fs*1.3（末行字高）
         n_lines = len(lines_multi_t)
         if (n_lines - 1) * fs * 1.25 + fs * 1.3 <= max_h:
@@ -1353,11 +1438,11 @@ def _plan_group_layout(group, translated, page_width, col_map, col_max_right, fo
         lines = lines_multi
     else:
         fontsize = 5
-        tw = fitz.get_text_length(translated, fontname=fontname, fontsize=fontsize)
+        tw = _measure_text_width(translated, fontsize, fontname, font_obj)
         if tw <= box_w:
             lines = [translated]
         else:
-            lines = _wrap_text(translated, fontname, fontsize, box_w)
+            lines = _wrap_text(translated, fontname, fontsize, box_w, font_obj=font_obj)
         # 兜底：5pt 仍放不下（译文异常过长）→ 按可容纳行数截断，
         # 宁可少字也不与下方内容重叠（max_y 硬边界失效时最后一道防线）
         max_lines = int((max_h - fontsize * 1.3) / (fontsize * 1.25)) + 1
@@ -1378,9 +1463,9 @@ def _plan_group_layout(group, translated, page_width, col_map, col_max_right, fo
     # 之后逐行 fs*1.25 均匀步进——避免"吸附碎片行 origin/x0"导致行距跳格、
     # 后半句偏右、超行溢出到下一格（照片区已按行拆组为单行组，不受影响）
     first = rows[0]
-    base_x = first["rect"].x0
+    base_x = box_x0 if (is_scanned and container is not None) else first["rect"].x0
     for i, line in enumerate(lines):
-        wid = fitz.get_text_length(line, fontname=fontname, fontsize=fontsize)
+        wid = _measure_text_width(line, fontsize, fontname, font_obj)
         x = base_x
         if x + wid > box_x1:
             x = max(box_x1 - wid, base_x)
@@ -1417,7 +1502,11 @@ def apply_translations_to_pdf(pdf, groups, translation_map, scanned=False, scann
             return pg in scanned_pages
         return scanned
 
-    fontname = "china-s"
+    fontfile, fontname, _wfont, font_obj = _resolve_target_font()
+    # 目标字体为日语/韩语/泰语时，若某行混入未翻译的简体中文回退字，切换备用中文字体防止出现方框乱码
+    _fb_fp, _fb_alias, _, _fb_obj = _resolve_target_font("中文")
+    fb_fontfile = _fb_fp if (_fb_fp and _fb_fp != fontfile) else None
+    fb_fontname = "f_fb"
     page_width = max(p.rect.width for p in pdf) if pdf else 595.3
     CROSS_RATIO = 0.4
 
@@ -1525,6 +1614,11 @@ def apply_translations_to_pdf(pdf, groups, translation_map, scanned=False, scann
             nxt = [y for y in all_y if y > g["rect"].y0 + 1]
             g["max_y"] = min(nxt) if nxt else page_h - 10
 
+    # 扫描页表格单元格硬底界：防止字高异常或行跨格导致译文冲出表格底线
+    for g in groups:
+        if _is_scanned_page(g["page"]) and g.get("container") is not None:
+            g["max_y"] = min(g["max_y"], g["container"].y1 + 1.5)
+
     # ========== 阶段1：全部涂白 ==========
     # 思路：先计算每组布局计划（字号/拆行/每行写入坐标），按"行原文区±1pt ∪ 行译文区"
     # 精确涂白——不再整列盒子全宽（避免盖邻格/照片上的超长色块）。
@@ -1556,7 +1650,9 @@ def apply_translations_to_pdf(pdf, groups, translation_map, scanned=False, scann
             nb = None
             for j in range(i + 1, len(gs_sorted)):
                 r2 = gs_sorted[j]["rect"]
-                if r2.y0 < r.y1 and r2.y1 > r.y0:
+                ov_y = min(r.y1, r2.y1) - max(r.y0, r2.y0)
+                # 必须有实质纵向重叠且在当前组右侧，避免擦边几 pt 就把宽度拦腰砍半
+                if r2.x0 >= r.x1 - 4 and ov_y > min(r.height, r2.height) * 0.35:
                     nb = r2.x0
                     break
             right_neighbor[id(g)] = nb
@@ -1571,7 +1667,8 @@ def apply_translations_to_pdf(pdf, groups, translation_map, scanned=False, scann
         page = pdf[pg]
         pm = page_pixs.get(pg)
         plan = _plan_group_layout(group, translated, page_width, col_map, col_max_right, fontname,
-                                  right_limit=right_neighbor.get(id(group)))
+                                  right_limit=right_neighbor.get(id(group)), font_obj=font_obj,
+                                  is_scanned=_is_scanned_page(pg))
         plans[gi] = plan
 
         fs = plan["fontsize"]
@@ -1663,12 +1760,18 @@ def apply_translations_to_pdf(pdf, groups, translation_map, scanned=False, scann
     # ========== 阶段2：按组写翻译文本（用阶段1的计划，坐标预计算好了） ==========
     small_count = 0          # 译文被缩到 7pt 以下的组数（结束时汇总提醒）
     min_small_fs = 99.0
+    _font_pages = set()
+    _fb_font_pages = set()
+    _wrote_any = False
     for gi, group in enumerate(groups):
         translated = translation_map.get(group["text"], group["text"])
         if translated == group["text"]:
             continue
 
         page = pdf[group["page"]]
+        if fontfile and page.number not in _font_pages:
+            page.insert_font(fontname=fontname, fontfile=fontfile)
+            _font_pages.add(page.number)
         plan = plans[gi]
         fontsize = plan["fontsize"]
         lines = plan["lines"]
@@ -1685,20 +1788,28 @@ def apply_translations_to_pdf(pdf, groups, translation_map, scanned=False, scann
                 text_color = (0, 0, 0)
             is_bold = plan["line_bold"][i]
 
+            line_font = fontname
+            if fb_fontfile and font_obj is not None and any(not font_obj.has_glyph(ord(ch)) for ch in line):
+                if page.number not in _fb_font_pages:
+                    page.insert_font(fontname=fb_fontname, fontfile=fb_fontfile)
+                    _fb_font_pages.add(page.number)
+                line_font = fb_fontname
+
             x, y = plan["line_xy"][i]
             page.insert_text(
                 _vis_pt(page, x, y), line,
                 fontsize=fontsize,
-                fontname=fontname,
+                fontname=line_font,
                 color=text_color,
                 overlay=True,
                 rotate=page.rotation,
             )
+            _wrote_any = True
             if is_bold:
                 page.insert_text(
                     _vis_pt(page, x + 0.4, y), line,
                     fontsize=fontsize,
-                    fontname=fontname,
+                    fontname=line_font,
                     color=text_color,
                     overlay=True,
                     rotate=page.rotation,
@@ -1708,12 +1819,86 @@ def apply_translations_to_pdf(pdf, groups, translation_map, scanned=False, scann
         log(f"  ⚠️ {small_count} 处译文因空间不足缩小到 7pt 以下（最小 {min_small_fs:.1f}pt），"
             f"建议人工检查显示效果（可加大容器或精简译文改善）")
 
+    if fontfile and _wrote_any:
+        try:
+            pdf.subset_fonts()
+        except Exception as _sub_err:
+            log(f"  [字体子集化跳过] {_sub_err}")
+
 def is_text_pdf(pdf):
     total_text = 0
     for page in pdf:
         text = page.get_text().strip()
         total_text += len(text)
     return total_text > 20
+
+
+def _has_unreliable_ocr_layer(page, img_area, page_area):
+    """检测扫描件自带的隐藏OCR文字层（如扫描仪/一体机生成的 Tr=3 不可见文本层）：
+    特征：整页大图覆盖（>50%页面积）、几乎无矢量绘图（<5）、且 texttrace 中 >=80% 为 type==3。"""
+    if page_area <= 0 or img_area <= page_area * 0.5:
+        return False
+    try:
+        if len(page.get_drawings()) >= 5:
+            return False
+        traces = page.get_texttrace()
+        if not traces:
+            return False
+        inv = sum(1 for t in traces if t.get("type") == 3)
+        return (inv / len(traces)) >= 0.8
+    except Exception:
+        return False
+
+
+def _detect_raster_cells(arr, scale):
+    """用 OpenCV 形态学检测扫描页图像中的闭合栅格表格单元格（视觉 pt 坐标）。
+    仅保留轮廓树奇数深度内孔（闭合白格，天然支持大格内嵌说明框），按面积升序排列。"""
+    try:
+        import cv2
+        import numpy as np
+    except Exception:
+        return []
+    try:
+        gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+        bw = cv2.adaptiveThreshold(
+            ~gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 15, -2)
+        hk = max(int(25 * scale), 30)
+        vk = max(int(12 * scale), 20)
+        h_mask = cv2.morphologyEx(
+            bw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (hk, 1)))
+        v_mask = cv2.morphologyEx(
+            bw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, vk)))
+        grid = cv2.dilate(
+            cv2.bitwise_or(h_mask, v_mask), np.ones((3, 3), np.uint8), iterations=1)
+        cnts, hier = cv2.findContours(grid, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+        if hier is None:
+            return []
+        h_arr = hier[0]
+        page_area = arr.shape[0] * arr.shape[1]
+        cells = []
+        for i, c in enumerate(cnts):
+            depth = 0
+            cur = h_arr[i][3]
+            while cur != -1:
+                depth += 1
+                cur = h_arr[cur][3]
+            if depth % 2 == 0:
+                continue  # 偶数为线条外轮廓或表格内嵌线条，奇数为闭合空白单元格内孔
+            x, y, w, h = cv2.boundingRect(c)
+            area = w * h
+            if w > 14 * scale and h > 9 * scale and area < page_area * 0.48:
+                cells.append(fitz.Rect(x / scale, y / scale, (x + w) / scale, (y + h) / scale))
+        cells.sort(key=lambda r: r.width * r.height)
+        return cells
+    except Exception:
+        return []
+
+
+_SCAN_NEW_PARA_RE = re.compile(
+    r'^\s*(?:第[一二三四五六七八九十百零\d]+[条章款节项]'
+    r'|[（(]第?\s*[\d一二三四五六七八九十]+\s*[阶段条章节项)）]'
+    r'|\d+\s*[、.．)）]|[①-⑳・•※【])'
+)
 
 
 # ---------- 扫描版 PDF：OCR 提取 ----------
@@ -1733,13 +1918,35 @@ def _get_ocr_engine():
     return _OCR_ENGINE
 
 
-def extract_texts_from_scanned_pdf(pdf, dpi=300, pages=None):
-    """扫描版 PDF 提取：每页渲染图像 → RapidOCR → 行级框转组。
+def _estimate_ocr_fontsize(rect, text, cell_rect=None):
+    """估算 OCR 文本框字号：
+    - 竖排框（高>宽×1.5）按字宽/每字高估算（兼容 261009 竖排标题修复）
+    - 横排框受字符有效 em 宽上限与单行表格格高上限双重约束（避免手写草书撑成巨字）"""
+    if rect.height > rect.width * 1.5:
+        _n = max(len(text.strip()), 1)
+        return max(min(rect.width * 0.9, rect.height / _n * 0.9), 6)
+    fs = max(rect.height * 0.78, 6)
+    _txt_s = text.strip()
+    _em_n = sum(1.0 if ord(ch) > 127 else 0.55 for ch in _txt_s)
+    if _em_n >= 2.2:
+        fs = min(fs, max((rect.width / _em_n) * 1.15, 7.0))
+    if cell_rect is not None and cell_rect.height < 32:
+        fs = min(fs, max(cell_rect.height * 0.65, 7.5))
+    return fs
+
+
+def extract_texts_from_scanned_pdf(pdf, dpi=250, pages=None):
+    """扫描版 PDF 提取：每页渲染图像 → OpenCV 检测闭合栅格单元格 → RapidOCR →
+    跨格手写框按格切分重识别 → 仅在同单元格内合并行与段落。
     pages：只处理指定页号集合（None=全部页；供混合 PDF 逐页分流用）。
     返回 (groups, unique_texts, text_to_id)，结构与 extract_texts_from_pdf 一致，
     写回/翻译流程可直接复用。"""
     from PIL import Image
     import numpy as np
+    try:
+        import cv2 as _cv2
+    except Exception:
+        _cv2 = None
 
     groups = []
     unique_texts = []
@@ -1753,9 +1960,19 @@ def extract_texts_from_scanned_pdf(pdf, dpi=300, pages=None):
         pm = page.get_pixmap(dpi=dpi, colorspace=fitz.csRGB)
         img = Image.frombytes("RGB", (pm.width, pm.height), pm.samples)
         arr = np.asarray(img)
+        raster_cells = _detect_raster_cells(arr, scale)
+
+        def _find_cell(pt_x, pt_y):
+            """返回包含 (pt_x, pt_y) 的最小面积栅格单元格索引（无则 None）"""
+            for ci, cr in enumerate(raster_cells):
+                if cr.x0 <= pt_x <= cr.x1 and cr.y0 <= pt_y <= cr.y1:
+                    return ci
+            return None
+
         out = engine(arr)
         rows = []
-        for bx, txt, sc in zip(out.boxes, out.txts, out.scores):
+        raw_items = zip(out.boxes, out.txts, out.scores) if (out and out.boxes is not None) else []
+        for bx, txt, sc in raw_items:
             try:
                 if not txt or float(sc) < 0.45:
                     continue
@@ -1766,82 +1983,170 @@ def extract_texts_from_scanned_pdf(pdf, dpi=300, pages=None):
             except Exception:
                 continue
             r = fitz.Rect(x0 / scale, y0 / scale, x1 / scale, y1 / scale)
-            # 竖排列框（整列一字，高远大于宽）字号按"字宽/每字高"估，不能用整列高×0.78
-            if r.height > r.width * 1.5:
-                _n = max(len(txt.strip()), 1)
-                fs = max(min(r.width * 0.9, r.height / _n * 0.9), 6)
-            else:
-                fs = max(r.height * 0.78, 6)
-            rows.append({"text": txt.strip(), "rect": r, "fontsize": fs,
-                         "color": 0, "flags": 0})
-        # 同一 y 带内、x 紧邻的框合并为一行（避免半字/缺字框拆成多个组）
-        rows.sort(key=lambda r: (round(r["rect"].y1, 1), r["rect"].x0))
-        merged = []
+            txt_clean = txt.strip()
+            if not txt_clean:
+                continue
+
+            # 跨同排多格的 OCR 框（常见于手写签名触碰竖线导致连框）→ 按单元格横界切片重跑单格 OCR
+            split_done = False
+            if _cv2 is not None and raster_cells and r.width > r.height * 1.3:
+                hit_cells = []
+                for ci, cr in enumerate(raster_cells):
+                    ov_y = min(r.y1, cr.y1) - max(r.y0, cr.y0)
+                    ov_x = min(r.x1, cr.x1) - max(r.x0, cr.x0)
+                    if ov_y > min(r.height, cr.height) * 0.4 and ov_x > min(cr.width * 0.25, 8.0):
+                        hit_cells.append((ci, cr))
+                # 排除包含其它命中格的父大格，仅保留最内层同排相邻格
+                leaf_hits = []
+                for ci, cr in hit_cells:
+                    is_parent = any(
+                        cj != ci and cr.x0 <= c2.x0 + 1 and cr.y0 <= c2.y0 + 1
+                        and cr.x1 >= c2.x1 - 1 and cr.y1 >= c2.y1 - 1
+                        for cj, c2 in hit_cells
+                    )
+                    if not is_parent:
+                        leaf_hits.append((ci, cr))
+                leaf_hits.sort(key=lambda it: it[1].x0)
+                if len(leaf_hits) >= 2:
+                    sub_rows = []
+                    pad = 16
+                    for ci, cr in leaf_hits:
+                        cx0_pt = max(cr.x0 + 1.0, 0.0)
+                        cx1_pt = min(cr.x1 - 1.0, arr.shape[1] / scale)
+                        cy0_pt = max(cr.y0 - 3.0, min(r.y0, cr.y0) - 1.0, 0.0)
+                        cy1_pt = min(cr.y1 + 2.0, max(r.y1, cr.y1) + 1.0, arr.shape[0] / scale)
+                        px0, py0 = int(cx0_pt * scale), int(cy0_pt * scale)
+                        px1, py1 = int(cx1_pt * scale), int(cy1_pt * scale)
+                        if px1 - px0 < 8 or py1 - py0 < 8:
+                            continue
+                        crop = _cv2.copyMakeBorder(
+                            arr[py0:py1, px0:px1], pad, pad, pad, pad,
+                            _cv2.BORDER_CONSTANT, value=(255, 255, 255))
+                        sub_out = engine(crop)
+                        if not sub_out or getattr(sub_out, "boxes", None) is None:
+                            continue
+                        for sbx, stxt, ssc in zip(sub_out.boxes, sub_out.txts, sub_out.scores):
+                            try:
+                                if not stxt or not stxt.strip() or float(ssc) < 0.45:
+                                    continue
+                                sx0 = min(p[0] for p in sbx)
+                                sy0 = min(p[1] for p in sbx)
+                                sx1 = max(p[0] for p in sbx)
+                                sy1 = max(p[1] for p in sbx)
+                            except Exception:
+                                continue
+                            sr = fitz.Rect(
+                                max(cx0_pt, cx0_pt + (sx0 - pad) / scale),
+                                max(cy0_pt, cy0_pt + (sy0 - pad) / scale),
+                                min(cx1_pt, cx0_pt + (sx1 - pad) / scale),
+                                min(cy1_pt, cy0_pt + (sy1 - pad) / scale),
+                            )
+                            if sr.width <= 1 or sr.height <= 1:
+                                continue
+                            s_clean = stxt.strip()
+                            sub_rows.append({
+                                "text": s_clean, "rect": sr,
+                                "fontsize": _estimate_ocr_fontsize(sr, s_clean, cr),
+                                "color": 0, "flags": 0, "cell_id": ci,
+                            })
+                    if sub_rows:
+                        rows.extend(sub_rows)
+                        split_done = True
+
+            if not split_done:
+                cid = _find_cell((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)
+                c_rect = raster_cells[cid] if cid is not None else None
+                rows.append({
+                    "text": txt_clean, "rect": r,
+                    "fontsize": _estimate_ocr_fontsize(r, txt_clean, c_rect),
+                    "color": 0, "flags": 0, "cell_id": cid,
+                })
+
+        # 按单元格分桶处理（同格内才允许横/纵向合并，杜绝跨格串字及多列交替打断段落）
+        buckets = {}
         for row in rows:
-            if merged:
-                last = merged[-1]
-                dy = abs((row["rect"].y0 + row["rect"].y1) / 2 - (last["rect"].y0 + last["rect"].y1) / 2)
-                gap = row["rect"].x0 - last["rect"].x1
-                # 仅"都是横排形"的框才按同一行合并——否则竖排列框（高>>宽）会被
-                # 旁边紧贴的横排块（如"重大災害対策会議"与右侧"PAC製：…"）并入同组
-                _both_wide_form = (row["rect"].height <= row["rect"].width * 1.2
-                                   and last["rect"].height <= last["rect"].width * 1.2)
-                if (_both_wide_form and dy < max(row["rect"].height, last["rect"].height) * 0.6
-                        and -4 < gap < last["fontsize"] * 2.2):
-                    nb = fitz.Rect(min(last["rect"].x0, row["rect"].x0),
-                                   min(last["rect"].y0, row["rect"].y0),
-                                   max(last["rect"].x1, row["rect"].x1),
-                                   max(last["rect"].y1, row["rect"].y1))
-                    last["text"] = last["text"] + row["text"]
-                    last["rect"] = nb
-                    last["fontsize"] = max(last["fontsize"], row["fontsize"])
-                    continue
-            merged.append(dict(row))
-        # 垂直合并成"段落组"：相邻行（同列缩进、行距近、上一行不以句末标点结尾）合并为一组。
-        # 与 native 版的分组行为对齐——否则每行一组时，译文（多行）没有下探空间，
-        # 被迫兜底放行导致多组译文叠在一起。
-        paragraphs = []
-        cur = []
-        for row in merged:
-            if cur:
-                last = cur[-1]
-                dy = row["rect"].y0 - last["rect"].y1
-                fs_ref = max(last["fontsize"], row["fontsize"])
-                x_ok = abs(row["rect"].x0 - last["rect"].x0) < fs_ref * 2.2
-                y_ok = -2.5 < dy < fs_ref * 1.0
-                prev_end = last["text"].rstrip()
-                cont = not prev_end.endswith(("。", "．", ".", "！", "？", "!", "?"))
-                if x_ok and y_ok and cont:
-                    cur.append(row)
-                    continue
+            buckets.setdefault(row.get("cell_id"), []).append(row)
+
+        free_rows = buckets.get(None, [])
+        body_right = max((r["rect"].x1 for r in free_rows), default=page.rect.width * 0.85)
+
+        for cid, brows in buckets.items():
+            # 1) 同一 y 带内、x 紧邻且同 cell_id 的框合并为一行
+            brows.sort(key=lambda r: (round(r["rect"].y1, 1), r["rect"].x0))
+            merged = []
+            for row in brows:
+                if merged:
+                    last = merged[-1]
+                    dy = abs((row["rect"].y0 + row["rect"].y1) / 2 - (last["rect"].y0 + last["rect"].y1) / 2)
+                    gap = row["rect"].x0 - last["rect"].x1
+                    # 仅"都是横排形"的框才按同一行合并——否则竖排列框（高>>宽）会被
+                    # 旁边紧贴的横排块（如"重大災害対策会議"与右侧"PAC製：…"）并入同组
+                    _both_wide_form = (row["rect"].height <= row["rect"].width * 1.2
+                                       and last["rect"].height <= last["rect"].width * 1.2)
+                    if (_both_wide_form and row.get("cell_id") == last.get("cell_id")
+                            and dy < max(row["rect"].height, last["rect"].height) * 0.6
+                            and -4 < gap < last["fontsize"] * 2.2):
+                        nb = fitz.Rect(min(last["rect"].x0, row["rect"].x0),
+                                       min(last["rect"].y0, row["rect"].y0),
+                                       max(last["rect"].x1, row["rect"].x1),
+                                       max(last["rect"].y1, row["rect"].y1))
+                        last["text"] = last["text"] + row["text"]
+                        last["rect"] = nb
+                        last["fontsize"] = max(last["fontsize"], row["fontsize"])
+                        continue
+                merged.append(dict(row))
+
+            # 2) 垂直合并成"段落组"
+            merged.sort(key=lambda r: (round(r["rect"].y0, 1), r["rect"].x0))
+            paragraphs = []
+            cur = []
+            for row in merged:
+                if cur:
+                    last = cur[-1]
+                    dy = row["rect"].y0 - last["rect"].y1
+                    fs_ref = max(last["fontsize"], row["fontsize"])
+                    y_ok = -2.5 < dy < fs_ref * 1.15
+                    prev_end = last["text"].rstrip()
+                    cont = not prev_end.endswith(("。", "．", ".", "！", "？", "!", "?"))
+                    # 条款/序号/项目符号开头必起新段
+                    new_para_head = bool(_SCAN_NEW_PARA_RE.match(row["text"]))
+                    # 自由正文上一行未到右边界即结束（标题/段尾短行），必起新段
+                    prev_short = (cid is None) and (last["rect"].x1 < body_right - fs_ref * 3.8)
+                    # 首行缩进/悬挂缩进容差：首两行间放宽到 3.6*fs，后续行收敛到 1.6*fs
+                    x_tol = fs_ref * 3.6 if len(cur) == 1 else fs_ref * 1.6
+                    x_ok = abs(row["rect"].x0 - last["rect"].x0) < x_tol
+                    if y_ok and cont and not new_para_head and not prev_short and x_ok:
+                        cur.append(row)
+                        continue
+                if cur:
+                    paragraphs.append(cur)
+                cur = [row]
             if cur:
                 paragraphs.append(cur)
-            cur = [row]
-        if cur:
-            paragraphs.append(cur)
 
-        for para in paragraphs:
-            para_text = "".join(r["text"] for r in para).strip()
-            if not para_text:
-                continue
-            p_rect = fitz.Rect(
-                min(r["rect"].x0 for r in para),
-                min(r["rect"].y0 for r in para),
-                max(r["rect"].x1 for r in para),
-                max(r["rect"].y1 for r in para),
-            )
-            if para_text in text_to_id:
-                idx = text_to_id[para_text]
-            else:
-                idx = len(unique_texts)
-                text_to_id[para_text] = idx
-                unique_texts.append(para_text)
-            groups.append({
-                "id": idx, "text": para_text, "rect": p_rect,
-                "page": pi, "cell": None, "rows": para,
-                "fontsize": max(r["fontsize"] for r in para), "origin": None,
-                "color": 0, "flags": 0,
-            })
+            container = raster_cells[cid] if cid is not None else None
+            for para in paragraphs:
+                para_text = "".join(r["text"] for r in para).strip()
+                if not para_text:
+                    continue
+                p_rect = fitz.Rect(
+                    min(r["rect"].x0 for r in para),
+                    min(r["rect"].y0 for r in para),
+                    max(r["rect"].x1 for r in para),
+                    max(r["rect"].y1 for r in para),
+                )
+                if para_text in text_to_id:
+                    idx = text_to_id[para_text]
+                else:
+                    idx = len(unique_texts)
+                    text_to_id[para_text] = idx
+                    unique_texts.append(para_text)
+                groups.append({
+                    "id": idx, "text": para_text, "rect": p_rect,
+                    "page": pi, "cell": cid, "container": container, "rows": para,
+                    "fontsize": max(r["fontsize"] for r in para), "origin": None,
+                    "color": 0, "flags": 0,
+                })
     return groups, unique_texts, text_to_id
 
 
@@ -2555,11 +2860,18 @@ def _add_group_textbox(doc, text, group, page_w_pt, page_h_pt, page, pm, did, ru
     group_w = rect.width
     group_h = rect.height
     box_w = min(group_w + 2, page_w_pt - rect.x0 + 1)  # 框宽（界内）
+    _, _, wfont, fobj = _resolve_target_font()
 
     # 字号适配：width_limit（单行需要缩行宽）与 height_limit（行数×行高 ≤ 框高）
     def est_lines(fs):
-        tw = fitz.get_text_length(text, fontname="china-s", fontsize=fs)
-        return max(1, math.ceil(tw / max(box_w - 2, 1))), tw
+        segs = text.split("\n") if text else [""]
+        total_n = 0
+        max_tw = 0.0
+        for seg in segs:
+            tw = _measure_text_width(seg, fs, font_obj=fobj)
+            max_tw = max(max_tw, tw)
+            total_n += max(1, math.ceil(tw / max(box_w - 2, 1)))
+        return max(1, total_n), max_tw
 
     fs = fontsize
     while fs >= 5:
@@ -2636,7 +2948,8 @@ def _add_group_textbox(doc, text, group, page_w_pt, page_h_pt, page, pm, did, ru
         '<w:p><w:pPr>'
         '<w:spacing w:before="0" w:after="0" w:line="264" w:lineRule="auto"/>'
         '<w:jc w:val="left"/></w:pPr>'
-        '<w:r><w:rPr><w:sz w:val="{sz}"/>'
+        '<w:r><w:rPr><w:rFonts w:ascii="{font_name}" w:hAnsi="{font_name}" w:eastAsia="{font_name}" w:cs="{font_name}"/>'
+        '<w:sz w:val="{sz}"/>'
         '<w:color w:val="{color}"/>{bold}</w:rPr>'
         '{text}'
         '</w:r>'
@@ -2650,6 +2963,7 @@ def _add_group_textbox(doc, text, group, page_w_pt, page_h_pt, page, pm, did, ru
         ns=nsdecls("wp", "a", "w") + ' xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"',
         x=x_emu, y=y_emu, w=w_emu, h=h_emu, did=did,
         sz=int(fs * 2), bold=bold, color=color_hex, bg=bg_hex,
+        font_name=escape(wfont),
         text=_text_br(escape(text)),
     )
 
@@ -2905,9 +3219,10 @@ def _replace_para_text_fit(para, new_text, cell):
     if orig_size <= 0:
         orig_size = 11
 
+    _, _, _, fobj = _resolve_target_font()
     fs = orig_size
     while fs >= 5:
-        tw = fitz.get_text_length(new_text, fontname="china-s", fontsize=fs)
+        tw = _measure_text_width(new_text, fs, font_obj=fobj)
         if tw <= width_pt * 1.2 or width_pt <= 0:
             break
         fs -= 0.5
@@ -3272,6 +3587,9 @@ def process_single_file(file_path):
                         img_area = max(img_area, r.width * r.height)
                 if chars < 20 and area > 0 and img_area > area * 0.5:
                     scan_pages.add(p.number)
+                elif _has_unreliable_ocr_layer(p, img_area, area):
+                    scan_pages.add(p.number)
+                    log(f"⚠️ 第 {p.number + 1} 页检测到扫描件自带隐藏OCR文字层（常含乱码/漏字），已自动切换本地OCR重识别")
             if FORCE_OCR and len(pdf) > 0:
                 scan_pages = set(range(len(pdf)))
                 log("⚠️ 已开启强制OCR识别：忽略文字层，按扫描件处理（仅输出 PDF/背景版）")
@@ -3281,13 +3599,13 @@ def process_single_file(file_path):
             if all_scanned:
                 log("⚠️ 全页为扫描图，需图片转文字，启用 OCR 引擎...")
                 log("⚠️ 识别精度取决于图片质量，可能发生各种识别错误。建议使用原始PDF或Word、excel等类型的源文件进行翻译")
-                groups, unique_texts, text_to_id = extract_texts_from_scanned_pdf(pdf, dpi=200, pages=scan_pages)
+                groups, unique_texts, text_to_id = extract_texts_from_scanned_pdf(pdf, dpi=250, pages=scan_pages)
                 t1 = time.time()
                 log(f"  [扫描版OCR分析] {t1 - t0:.2f}s，识别 {len(groups)} 组")
             elif scan_pages:
                 log(f"⚠️ 混合PDF（{len(scan_pages)}/{len(pdf)} 页为扫描图），逐页分流处理...")
                 groups, unique_texts, text_to_id = extract_texts_from_pdf(pdf)
-                g_ocr, u_ocr, t_ocr = extract_texts_from_scanned_pdf(pdf, dpi=200, pages=scan_pages)
+                g_ocr, u_ocr, t_ocr = extract_texts_from_scanned_pdf(pdf, dpi=250, pages=scan_pages)
                 groups = groups + g_ocr
                 # 合并后重建唯一映射（去重）
                 unique_texts = []
