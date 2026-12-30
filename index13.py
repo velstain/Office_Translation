@@ -343,9 +343,104 @@ def _poll_log():
 # ==========================
 # 模型把 system 提示词混入译文的特征片段（实测中→中时模型会复读提示词，
 # 如"请将用户输入翻译成中文。保持原意…"，用长片段检测以降低误伤）
-_PROMPT_MARKERS = ('你是一个专业翻译引擎', '请将用户输入翻译成', '只输出翻译结果，不要解释',
+_PROMPT_MARKERS = ('你是一个专业翻译引擎', '专业办公与技术文档翻译引擎', '请将用户输入翻译成', '请将用户输入准确翻译成',
+                   '只输出翻译结果，不要解释', '切勿音译为片假名',
                    'professional translation engine', 'Only output the translation',
                    'Keep the original meaning', '不要添加引号')
+
+# 记录当前 API 节点是否支持多模态图片输入（按 URL 缓存，避免重复探测拖慢速度）
+_VLM_SUPPORT_CACHE = {}
+
+
+def _can_reach_api_fast(api_url, timeout=1.2):
+    """快速 TCP 探测内网 API 是否可达（离线/开 VPN 时 1s 内跳过，避免阻塞）"""
+    if not api_url:
+        return False
+    if _VLM_SUPPORT_CACHE.get(api_url) is False:
+        return False
+    try:
+        import socket
+        from urllib.parse import urlparse
+        u = urlparse(api_url)
+        host = u.hostname
+        port = u.port or (443 if u.scheme == "https" else 80)
+        if not host:
+            return False
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except Exception:
+        _VLM_SUPPORT_CACHE[api_url] = False
+        return False
+
+
+def _vlm_ocr_crop(crop_rgb_arr):
+    """调用当前多模态 LLM API 对低置信度/手写切片做 OCR 复核。
+    若节点不可达或未启用视觉编码器（返回 400/404/415/422/501），自动缓存禁用并回退本地 OCR。"""
+    if not API_URL or crop_rgb_arr is None or getattr(crop_rgb_arr, "size", 0) == 0:
+        return None
+    if _VLM_SUPPORT_CACHE.get(API_URL) is False:
+        return None
+    if not _can_reach_api_fast(API_URL):
+        return None
+    try:
+        import base64
+        import io
+        import urllib.error
+        from PIL import Image
+
+        img = Image.fromarray(crop_rgb_arr)
+        if img.height < 56:
+            scale_up = 2
+            img = img.resize((max(img.width * scale_up, 1), max(img.height * scale_up, 1)), Image.BICUBIC)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        payload = {
+            "model": MODEL_NAME,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                        {
+                            "type": "text",
+                            "text": (
+                                "请精确识别图片中的文字（含手写签名、日期或编号），"
+                                "只输出识别出的原始文字本身，不要解释、不要加引号或Markdown；"
+                                "若图片空白无字请只输出EMPTY。"
+                            ),
+                        },
+                    ],
+                }
+            ],
+            "temperature": 0.0,
+            "stream": False,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        req = urllib.request.Request(
+            API_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+        _VLM_SUPPORT_CACHE[API_URL] = True
+        raw = (result["choices"][0]["message"]["content"] or "").strip()
+        raw = raw.strip("`'\"“”‘’ \t\r\n")
+        if not raw or raw.upper() == "EMPTY":
+            return None
+        if any(mk in raw for mk in _PROMPT_MARKERS) or len(raw) > 60:
+            return None
+        return re.sub(r"\s+", " ", raw).strip() or None
+    except urllib.error.HTTPError as e:
+        if e.code in (400, 404, 415, 422, 501):
+            _VLM_SUPPORT_CACHE[API_URL] = False
+            log("  [OCR复核] 当前模型节点不支持图片输入，保持纯本地OCR")
+        return None
+    except Exception:
+        return None
 
 
 def qwen_translate(text, target_lang="中文"):
@@ -353,8 +448,16 @@ def qwen_translate(text, target_lang="中文"):
     if not text or not str(text).strip():return ""
 
     text = str(text).strip()
+    extra_rule = ""
+    if target_lang in ("日语", "中文"):
+        extra_rule = "中日互译时，汉字人名请保留汉字（或对应目标语标准汉字），切勿音译为片假名，也不要随意更改人名用字。"
+    sys_prompt = (
+        f"你是一个专业办公与技术文档翻译引擎，请将用户输入准确翻译成{target_lang}。"
+        f"保持原意与原有换行、序号格式，术语采用规范书面语。{extra_rule}"
+        f"只输出翻译结果，不要解释，不要添加引号。"
+    )
     messages = [
-        {"role": "system", "content": f"你是一个专业翻译引擎，请将用户输入翻译成{target_lang}。保持原意。只输出翻译结果，不要解释，不要添加引号。"},
+        {"role": "system", "content": sys_prompt},
         {"role": "user", "content": text}
     ]
     try:
@@ -1383,8 +1486,11 @@ def _plan_group_layout(group, translated, page_width, col_map, col_max_right, fo
         elif right_limit is not None:
             box_x1 = min(col_max_right.get(cid, rect.x1) - 2, page_width, right_limit - 2)
         else:
-            # 右侧空旷：放宽到列右界（至少保留本格右缘+8pt 的余量）
-            box_x1 = min(max(col_max_right.get(cid, rect.x1), rect.x1 + 8) - 2, page_width)
+            # 右侧空旷：扫描页自由正文放宽到页右缘，避免窄引导句被列宽压成多行撞下方宽行
+            if is_scanned and container is None:
+                box_x1 = min(max(col_max_right.get(cid, rect.x1), page_width * 0.88, rect.x1 + 12) - 2, page_width - 20)
+            else:
+                box_x1 = min(max(col_max_right.get(cid, rect.x1), rect.x1 + 8) - 2, page_width)
         if box_x1 <= box_x0:
             box_x1 = rect.x1
     box_w = box_x1 - box_x0
@@ -1400,12 +1506,13 @@ def _plan_group_layout(group, translated, page_width, col_map, col_max_right, fo
     else:
         base_y = rect.y0 + fontsize
     max_y0 = group.get("max_y", rect.y1 + fontsize * 3)
-    max_h = max_y0 - base_y - 2
-    if is_scanned and container is not None:
-        # 扫描表格单元格硬边界：不能因为原手写字框高而突破底线
-        max_h = max(max_h, min(container.height, max_y0 - container.y0))
-    elif max_h < rect.height:
-        max_h = rect.height
+    if is_scanned:
+        # 扫描页严格受下方相邻组/单元格底界约束，绝不用 rect.height 强行撑高导致多行叠字
+        max_h = max(max_y0 - base_y - 1.0, 6.5)
+    else:
+        max_h = max_y0 - base_y - 2
+        if max_h < rect.height:
+            max_h = rect.height
 
     # 字号（单行优先 ≥7pt；否则多行）
     fs_single = None
@@ -1544,6 +1651,18 @@ def apply_translations_to_pdf(pdf, groups, translation_map, scanned=False, scann
         pm = p.get_pixmap(matrix=fitz.Matrix(2, 2), colorspace=fitz.csRGB)
         page_pixs[p.number] = pm
 
+    # 扫描页移除原有 Tr=3 隐藏乱码文字层（不动底图像素，避免复制文本或检索串入乱码）
+    # 注意旋转页 add_redact_annot 使用未旋转 mediabox 坐标，必须经 derotation_matrix 转换
+    for p in pdf:
+        if _is_scanned_page(p.number) and len(p.get_text().strip()) > 0:
+            try:
+                _red_r = p.rect * p.derotation_matrix if p.rotation else p.rect
+                p.add_redact_annot(_red_r, fill=False)
+                p.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,
+                                   graphics=fitz.PDF_REDACT_LINE_ART_NONE)
+            except Exception:
+                pass
+
     def sample_bg_color(pm, rect, zoom=2.0):
         """行主体带采样：rect 内部条带（y0+1.5pt~y1-1.5pt）像素众数（排除近黑文字/线），
         避免旧"下缘条带"扫入下一格底纹（如 7年6个月/静电5个月 紫格文字贴下格黄底）；
@@ -1613,6 +1732,31 @@ def apply_translations_to_pdf(pdf, groups, translation_map, scanned=False, scann
         for i, g in enumerate(fg):
             nxt = [y for y in all_y if y > g["rect"].y0 + 1]
             g["max_y"] = min(nxt) if nxt else page_h - 10
+
+    # 同页水平重叠几何防撞（消灭窄行撞下方宽行、大格内不同缩进行互撞）
+    by_pg_all = {}
+    for g in groups:
+        by_pg_all.setdefault(g["page"], []).append(g)
+    for _pg, pg_gs in by_pg_all.items():
+        _sc_pg = _is_scanned_page(_pg)
+        for g in pg_gs:
+            gr = g["rect"]
+            gx0 = gr.x0
+            if _sc_pg and g.get("container") is not None:
+                gx1 = g["container"].x1 - 1.5
+            elif gr.width > page_width * CROSS_RATIO:
+                gx1 = gr.x1
+            else:
+                gx1 = max(gr.x1, col_max_right.get(col_map.get(gx0, 1), gr.x1))
+            for g2 in pg_gs:
+                if g2 is g:
+                    continue
+                r2 = g2["rect"]
+                if r2.y0 <= gr.y0 + 3:
+                    continue
+                if min(gx1, r2.x1) - max(gx0, r2.x0) > 8:
+                    if r2.y0 < g["max_y"]:
+                        g["max_y"] = r2.y0
 
     # 扫描页表格单元格硬底界：防止字高异常或行跨格导致译文冲出表格底线
     for g in groups:
@@ -1935,9 +2079,32 @@ def _estimate_ocr_fontsize(rect, text, cell_rect=None):
     return fs
 
 
+def _is_red_stamp_box(arr, rect, scale):
+    """检测扫描页上的红色公章/受控章文本框：红墨像素占非白笔画比例 >=50% 时跳过不抹白不翻译"""
+    if rect.width > 95 or rect.height > 95:
+        return False
+    try:
+        x0 = max(int(rect.x0 * scale), 0)
+        y0 = max(int(rect.y0 * scale), 0)
+        x1 = min(int(rect.x1 * scale), arr.shape[1])
+        y1 = min(int(rect.y1 * scale), arr.shape[0])
+        if x1 <= x0 or y1 <= y0:
+            return False
+        crop = arr[y0:y1, x0:x1].astype("int16")
+        ink = crop.min(axis=2) < 215
+        n_ink = int(ink.sum())
+        if n_ink < 12:
+            return False
+        red_ink = ink & ((crop[:, :, 0] - crop[:, :, 1]) > 28) & ((crop[:, :, 0] - crop[:, :, 2]) > 22)
+        return (float(red_ink.sum()) / n_ink) >= 0.50
+    except Exception:
+        return False
+
+
 def extract_texts_from_scanned_pdf(pdf, dpi=250, pages=None):
     """扫描版 PDF 提取：每页渲染图像 → OpenCV 检测闭合栅格单元格 → RapidOCR →
-    跨格手写框按格切分重识别 → 仅在同单元格内合并行与段落。
+    跳过红色公章 → 跨格手写框按格切分重识别（低置信度自动走多模态 VLM 复核）→
+    仅在同单元格内合并行与段落。
     pages：只处理指定页号集合（None=全部页；供混合 PDF 逐页分流用）。
     返回 (groups, unique_texts, text_to_id)，结构与 extract_texts_from_pdf 一致，
     写回/翻译流程可直接复用。"""
@@ -1953,6 +2120,7 @@ def extract_texts_from_scanned_pdf(pdf, dpi=250, pages=None):
     text_to_id = {}
     scale = dpi / 72.0
     engine = _get_ocr_engine()
+    vlm_ok = _can_reach_api_fast(API_URL)
 
     for pi, page in enumerate(pdf):
         if pages is not None and pi not in pages:
@@ -1974,7 +2142,8 @@ def extract_texts_from_scanned_pdf(pdf, dpi=250, pages=None):
         raw_items = zip(out.boxes, out.txts, out.scores) if (out and out.boxes is not None) else []
         for bx, txt, sc in raw_items:
             try:
-                if not txt or float(sc) < 0.45:
+                sc_f = float(sc)
+                if not txt or sc_f < 0.30:
                     continue
                 x0 = min(p[0] for p in bx)
                 y0 = min(p[1] for p in bx)
@@ -1985,6 +2154,9 @@ def extract_texts_from_scanned_pdf(pdf, dpi=250, pages=None):
             r = fitz.Rect(x0 / scale, y0 / scale, x1 / scale, y1 / scale)
             txt_clean = txt.strip()
             if not txt_clean:
+                continue
+            # 跳过红色印章/受控章（保留原件红章不涂白不翻译）
+            if _is_red_stamp_box(arr, r, scale):
                 continue
 
             # 跨同排多格的 OCR 框（常见于手写签名触碰竖线导致连框）→ 按单元格横界切片重跑单格 OCR
@@ -2019,48 +2191,111 @@ def extract_texts_from_scanned_pdf(pdf, dpi=250, pages=None):
                         px1, py1 = int(cx1_pt * scale), int(cy1_pt * scale)
                         if px1 - px0 < 8 or py1 - py0 < 8:
                             continue
+                        raw_slice = arr[py0:py1, px0:px1]
                         crop = _cv2.copyMakeBorder(
-                            arr[py0:py1, px0:px1], pad, pad, pad, pad,
+                            raw_slice, pad, pad, pad, pad,
                             _cv2.BORDER_CONSTANT, value=(255, 255, 255))
                         sub_out = engine(crop)
-                        if not sub_out or getattr(sub_out, "boxes", None) is None:
-                            continue
-                        for sbx, stxt, ssc in zip(sub_out.boxes, sub_out.txts, sub_out.scores):
-                            try:
-                                if not stxt or not stxt.strip() or float(ssc) < 0.45:
+                        cell_sub = []
+                        best_sc = 0.0
+                        if sub_out and getattr(sub_out, "boxes", None) is not None:
+                            for sbx, stxt, ssc in zip(sub_out.boxes, sub_out.txts, sub_out.scores):
+                                try:
+                                    ssc_f = float(ssc)
+                                    if not stxt or not stxt.strip() or ssc_f < 0.45:
+                                        continue
+                                    sx0 = min(p[0] for p in sbx)
+                                    sy0 = min(p[1] for p in sbx)
+                                    sx1 = max(p[0] for p in sbx)
+                                    sy1 = max(p[1] for p in sbx)
+                                except Exception:
                                     continue
-                                sx0 = min(p[0] for p in sbx)
-                                sy0 = min(p[1] for p in sbx)
-                                sx1 = max(p[0] for p in sbx)
-                                sy1 = max(p[1] for p in sbx)
-                            except Exception:
-                                continue
-                            sr = fitz.Rect(
-                                max(cx0_pt, cx0_pt + (sx0 - pad) / scale),
-                                max(cy0_pt, cy0_pt + (sy0 - pad) / scale),
-                                min(cx1_pt, cx0_pt + (sx1 - pad) / scale),
-                                min(cy1_pt, cy0_pt + (sy1 - pad) / scale),
-                            )
-                            if sr.width <= 1 or sr.height <= 1:
-                                continue
-                            s_clean = stxt.strip()
-                            sub_rows.append({
-                                "text": s_clean, "rect": sr,
-                                "fontsize": _estimate_ocr_fontsize(sr, s_clean, cr),
-                                "color": 0, "flags": 0, "cell_id": ci,
-                            })
+                                sr = fitz.Rect(
+                                    max(cx0_pt, cx0_pt + (sx0 - pad) / scale),
+                                    max(cy0_pt, cy0_pt + (sy0 - pad) / scale),
+                                    min(cx1_pt, cx0_pt + (sx1 - pad) / scale),
+                                    min(cy1_pt, cy0_pt + (sy1 - pad) / scale),
+                                )
+                                if sr.width <= 1 or sr.height <= 1 or _is_red_stamp_box(arr, sr, scale):
+                                    continue
+                                s_clean = stxt.strip()
+                                best_sc = max(best_sc, ssc_f)
+                                cell_sub.append({
+                                    "text": s_clean, "rect": sr,
+                                    "fontsize": _estimate_ocr_fontsize(sr, s_clean, cr),
+                                    "color": 0, "flags": 0, "cell_id": ci, "raw_sc": ssc_f,
+                                })
+                        # 跨格切分格漏检或置信度偏低（手写签名/日期）→ 尝试多模态大模型小图复核
+                        if vlm_ok and _VLM_SUPPORT_CACHE.get(API_URL) is not False and (not cell_sub or best_sc < 0.86):
+                            sr_chk = fitz.Rect(cr.x0 + 1.5, cr.y0 + 1.5, cr.x1 - 1.5, cr.y1 - 1.5)
+                            if not _is_red_stamp_box(arr, sr_chk, scale):
+                                vlm_txt = _vlm_ocr_crop(raw_slice)
+                                if vlm_txt:
+                                    if cell_sub:
+                                        uni = fitz.Rect(
+                                            min(x["rect"].x0 for x in cell_sub),
+                                            min(x["rect"].y0 for x in cell_sub),
+                                            max(x["rect"].x1 for x in cell_sub),
+                                            max(x["rect"].y1 for x in cell_sub),
+                                        )
+                                        cell_sub = [{
+                                            "text": vlm_txt, "rect": uni,
+                                            "fontsize": _estimate_ocr_fontsize(uni, vlm_txt, cr),
+                                            "color": 0, "flags": 0, "cell_id": ci, "raw_sc": 0.99,
+                                        }]
+                                    else:
+                                        cell_sub = [{
+                                            "text": vlm_txt, "rect": sr_chk,
+                                            "fontsize": _estimate_ocr_fontsize(sr_chk, vlm_txt, cr),
+                                            "color": 0, "flags": 0, "cell_id": ci, "raw_sc": 0.99,
+                                        }]
+                        if cell_sub:
+                            sub_rows.extend(cell_sub)
                     if sub_rows:
                         rows.extend(sub_rows)
                         split_done = True
 
             if not split_done:
+                if sc_f < 0.45:
+                    continue
                 cid = _find_cell((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)
                 c_rect = raster_cells[cid] if cid is not None else None
                 rows.append({
                     "text": txt_clean, "rect": r,
                     "fontsize": _estimate_ocr_fontsize(r, txt_clean, c_rect),
-                    "color": 0, "flags": 0, "cell_id": cid,
+                    "color": 0, "flags": 0, "cell_id": cid, "raw_sc": sc_f,
                 })
+
+        # 普通低置信度框（<0.82，每页最多取最低 10 个）并发调用多模态复核
+        low_conf = [rw for rw in rows if rw.get("raw_sc", 1.0) < 0.82]
+        if low_conf and vlm_ok and _VLM_SUPPORT_CACHE.get(API_URL) is not False:
+            low_conf.sort(key=lambda rw: rw.get("raw_sc", 1.0))
+            low_conf = low_conf[:10]
+            from concurrent.futures import ThreadPoolExecutor
+
+            def _recheck_one(rw):
+                rr = rw["rect"]
+                px0 = max(int((rr.x0 - 2.0) * scale), 0)
+                py0 = max(int((rr.y0 - 2.0) * scale), 0)
+                px1 = min(int((rr.x1 + 2.0) * scale), arr.shape[1])
+                py1 = min(int((rr.y1 + 2.0) * scale), arr.shape[0])
+                if px1 - px0 < 8 or py1 - py0 < 8:
+                    return None
+                return rw, _vlm_ocr_crop(arr[py0:py1, px0:px1])
+
+            try:
+                with ThreadPoolExecutor(max_workers=BATCH_CONCURRENCY) as ex:
+                    for res in ex.map(_recheck_one, low_conf):
+                        if not res:
+                            continue
+                        rw, vt = res
+                        if vt:
+                            rw["text"] = vt
+                            c_rect = raster_cells[rw["cell_id"]] if rw.get("cell_id") is not None else None
+                            rw["fontsize"] = _estimate_ocr_fontsize(rw["rect"], vt, c_rect)
+                            rw["raw_sc"] = 0.99
+            except Exception:
+                pass
 
         # 按单元格分桶处理（同格内才允许横/纵向合并，杜绝跨格串字及多列交替打断段落）
         buckets = {}
@@ -2068,7 +2303,12 @@ def extract_texts_from_scanned_pdf(pdf, dpi=250, pages=None):
             buckets.setdefault(row.get("cell_id"), []).append(row)
 
         free_rows = buckets.get(None, [])
-        body_right = max((r["rect"].x1 for r in free_rows), default=page.rect.width * 0.85)
+        # 用宽行 85% 分位数估正文右界，避免角落孤立印章/页眉撑大右界导致满行被误切为短行
+        wide_x1 = sorted(r["rect"].x1 for r in free_rows if r["rect"].width > page.rect.width * 0.35)
+        if wide_x1:
+            body_right = wide_x1[min(int(len(wide_x1) * 0.85), len(wide_x1) - 1)]
+        else:
+            body_right = max((r["rect"].x1 for r in free_rows), default=page.rect.width * 0.85)
 
         for cid, brows in buckets.items():
             # 1) 同一 y 带内、x 紧邻且同 cell_id 的框合并为一行
@@ -2110,8 +2350,12 @@ def extract_texts_from_scanned_pdf(pdf, dpi=250, pages=None):
                     cont = not prev_end.endswith(("。", "．", ".", "！", "？", "!", "?"))
                     # 条款/序号/项目符号开头必起新段
                     new_para_head = bool(_SCAN_NEW_PARA_RE.match(row["text"]))
-                    # 自由正文上一行未到右边界即结束（标题/段尾短行），必起新段
-                    prev_short = (cid is None) and (last["rect"].x1 < body_right - fs_ref * 3.8)
+                    # 自由正文上一行未到右边界，或宽表格格内上一行明显是短小标题（如"対策"/"出席者"），必起新段
+                    if cid is None:
+                        prev_short = last["rect"].x1 < body_right - fs_ref * 3.8
+                    else:
+                        _cw = raster_cells[cid].width
+                        prev_short = (_cw > 120) and (last["rect"].x1 < raster_cells[cid].x0 + _cw * 0.55)
                     # 首行缩进/悬挂缩进容差：首两行间放宽到 3.6*fs，后续行收敛到 1.6*fs
                     x_tol = fs_ref * 3.6 if len(cur) == 1 else fs_ref * 1.6
                     x_ok = abs(row["rect"].x0 - last["rect"].x0) < x_tol
@@ -2835,22 +3079,37 @@ def create_docx_from_pdf(pdf_path, output, groups=None):
         bg_png = _make_cleaned_bg(pdf[page_idx], page_idx, pages.get(page_idx, []), pm2)
         _add_bg_image(doc, bg_png, cur_w_pt, cur_h_pt, drawing_id, ar)
         drawing_id += 1
-        # 该页翻译文字文本框（每组一框：框=组rect原文区域；透明填充，文字只作为译文层）
-        for g in pages.get(page_idx, []):
+        # 该页翻译文字文本框（每组一框：充分利用单元格/右邻空白，透明填充 + autoFit 防裁字）
+        pg_groups = pages.get(page_idx, [])
+        rn_map = {}
+        gs_sorted = sorted(pg_groups, key=lambda x: x["rect"].x0)
+        for i, g in enumerate(gs_sorted):
+            r = g["rect"]
+            nb = None
+            for j in range(i + 1, len(gs_sorted)):
+                r2 = gs_sorted[j]["rect"]
+                ov_y = min(r.y1, r2.y1) - max(r.y0, r2.y0)
+                if r2.x0 >= r.x1 - 4 and ov_y > min(r.height, r2.height) * 0.35:
+                    nb = r2.x0
+                    break
+            rn_map[id(g)] = nb
+        for g in pg_groups:
             trans = cache.get(g["text"], g["text"])
             if not trans or trans == g["text"]:
                 continue
-            _add_group_textbox(doc, trans, g, cur_w_pt, cur_h_pt, pdf[page_idx], pm2, drawing_id, ar)
+            _add_group_textbox(
+                doc, trans, g, cur_w_pt, cur_h_pt, pdf[page_idx], pm2, drawing_id, ar,
+                col_map=col_map, col_max_right=col_max_right, right_limit=rn_map.get(id(g)),
+            )
             drawing_id += 1
 
     pdf.close()
     doc.save(output)
 
 
-def _add_group_textbox(doc, text, group, page_w_pt, page_h_pt, page, pm, did, run):
-    """每组一个浮动文本框：框=组rect（原文文本区±1pt，遮盖等宽完整的原日文区域）。
-    译文在框内换行排版、字号按框宽/框高内适配（行数*1.32*fs ≤ 框高），
-    内边距0、文字顶对齐——框恰好盖住原文区：原日文不露、译文不削字。"""
+def _add_group_textbox(doc, text, group, page_w_pt, page_h_pt, page, pm, did, run, col_map=None, col_max_right=None, right_limit=None):
+    """每组一个浮动文本框：框宽充分利用单元格/右邻空白，透明无边框 + 关闭 Word 中西文自动加宽 + spAutoFit，
+    彻底消除末尾吞字与末行下半截被削平。"""
     import math
     from docx.oxml.ns import qn, nsdecls
     from docx.oxml import parse_xml
@@ -2859,7 +3118,15 @@ def _add_group_textbox(doc, text, group, page_w_pt, page_h_pt, page, pm, did, ru
     fontsize = group["fontsize"] or 10
     group_w = rect.width
     group_h = rect.height
-    box_w = min(group_w + 2, page_w_pt - rect.x0 + 1)  # 框宽（界内）
+    container = group.get("container")
+    if container is not None and container.x1 > rect.x0 + 4:
+        avail_x1 = min(container.x1 - 1.0, page_w_pt)
+    elif right_limit is not None:
+        avail_x1 = min(right_limit - 1.5, page_w_pt)
+    else:
+        col_r = col_max_right.get(col_map.get(rect.x0, 1), rect.x1) if (col_map and col_max_right) else rect.x1
+        avail_x1 = min(max(col_r, rect.x1 + 16), page_w_pt - 8)
+    box_w = min(max(group_w + 3, avail_x1 - rect.x0 + 1), page_w_pt - rect.x0 + 1)
     _, _, wfont, fobj = _resolve_target_font()
 
     # 字号适配：width_limit（单行需要缩行宽）与 height_limit（行数×行高 ≤ 框高）
@@ -2946,7 +3213,8 @@ def _add_group_textbox(doc, text, group, page_w_pt, page_h_pt, page, pm, did, ru
         '</wps:spPr>'
         '<wps:txbx><w:txbxContent>'
         '<w:p><w:pPr>'
-        '<w:spacing w:before="0" w:after="0" w:line="264" w:lineRule="auto"/>'
+        '<w:autoSpaceDE w:val="0"/><w:autoSpaceDN w:val="0"/>'
+        '<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/>'
         '<w:jc w:val="left"/></w:pPr>'
         '<w:r><w:rPr><w:rFonts w:ascii="{font_name}" w:hAnsi="{font_name}" w:eastAsia="{font_name}" w:cs="{font_name}"/>'
         '<w:sz w:val="{sz}"/>'
@@ -2955,7 +3223,7 @@ def _add_group_textbox(doc, text, group, page_w_pt, page_h_pt, page, pm, did, ru
         '</w:r>'
         '</w:p>'
         '</w:txbxContent></wps:txbx>'
-        '<wps:bodyPr wrap="square" lIns="0" tIns="0" rIns="0" bIns="0"/>'
+        '<wps:bodyPr wrap="square" lIns="0" tIns="0" rIns="0" bIns="0"><a:spAutoFit/></wps:bodyPr>'
         '</wps:wsp></a:graphicData></a:graphic>'
         '</wp:anchor>'
         '</w:drawing>'
@@ -3382,6 +3650,7 @@ def translate_worker():
     global last_lang
     global istranslating
 
+    _VLM_SUPPORT_CACHE.clear()
     if TARGET_LANG != last_lang:
         cache.clear()
         last_lang = TARGET_LANG
